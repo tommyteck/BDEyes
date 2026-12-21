@@ -1,0 +1,1965 @@
+-- =====================================================================
+--  BD Eyes plugin for Q-SYS  -  By TomTek Designs
+--  Control of a BD Eyes pair (two HUB75 LED panels, Left leads, Right
+--  follows) over the Left board's HTTP API, on a panel styled like the
+--  DMXinator plugin. Type the Left board's IP address and it connects.
+--
+--  Scoreboard game data comes from one of three sources:
+--    ESPN             the plugin follows one team on ESPN's scoreboard
+--    Game Day plugin  reads the TomTek Designs NFL Game Day Controller
+--                     in the same design (no second ESPN poll)
+--    Pins             the Scoreboard page's fields, typed or wired
+-- =====================================================================
+local PLUGIN_VERSION = "1.7.0"   -- keep in step with SCRIPT_VERSION in the runtime below
+PluginInfo = {
+  Name = "TomTek Designs~BD Eyes " .. PLUGIN_VERSION,   -- shown in Designer's plugin list
+  Version = PLUGIN_VERSION,
+  BuildVersion = PLUGIN_VERSION .. ".0",
+  Id = "e043d640-aad6-440a-85fa-956915afbd4b",
+  Author = "TomTek Designs",
+  Description = "Control of a BD Eyes LED panel pair, with a Scoreboard fed from ESPN, the NFL Game Day Controller or pins",
+  ShowDebug = true,
+}
+
+local PAGE_NAMES = { "Live", "Scoreboard", "RTA", "People" }
+
+function GetColor(props)
+  return { 255, 176, 32 }
+end
+
+function GetPrettyName(props)
+  return "BD Eyes " .. PLUGIN_VERSION .. "\nBy TomTek Designs"
+end
+
+function GetPages(props)
+  local pages = {}
+  for pageIndex, pageName in ipairs(PAGE_NAMES) do pages[pageIndex] = { name = pageName } end
+  return pages
+end
+
+function GetProperties()
+  return {}
+end
+
+function GetControls(props)
+  local controls = {}
+  local function add(definition) controls[#controls + 1] = definition end
+  local function textIndicator(name) add({ Name = name, ControlType = "Indicator", IndicatorType = "Text", Count = 1, UserPin = true, PinStyle = "Output" }) end
+  local function led(name) add({ Name = name, ControlType = "Indicator", IndicatorType = "Led", Count = 1, UserPin = true, PinStyle = "Output" }) end
+  local function toggles(name, count) add({ Name = name, ControlType = "Button", ButtonType = "Toggle", Count = count or 1, UserPin = true, PinStyle = "Both" }) end
+  local function triggers(name) add({ Name = name, ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = true, PinStyle = "Input" }) end
+  local function textField(name) add({ Name = name, ControlType = "Text", Count = 1, UserPin = true, PinStyle = "Both" }) end
+
+  -- Connection and header (every page)
+  textField("IPAddress")
+  led("Connected"); textIndicator("ConnectionStatus"); textIndicator("Hostname"); textIndicator("Side")
+  textIndicator("Firmware"); textIndicator("ScriptVersion")
+  -- Live page
+  for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime" }) do
+    textIndicator(tile .. "Value"); textIndicator(tile .. "Detail")
+  end
+  toggles("Look", 5)                                             -- Eyes, Images, Scoreboard, RTA Spectrum, Flag
+  add({ Name = "Brightness", ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Both" })
+  triggers("NextImage"); triggers("TestPattern"); textIndicator("LookStatus")
+  -- Content priority list: Scoreboard, RTA Spectrum, Eyes, Images or None per slot
+  textField("Priority1"); textField("Priority2"); textField("Priority3")
+  triggers("LookAuto"); textIndicator("ContentStatus")
+  textField("EyeStyle")                                          -- combo box: Classic, Bette Davis, Cleopatra, Sexy, Cartoon
+  triggers("RefreshTeams"); triggers("Reboot"); textIndicator("ToolsStatus")
+  -- Scoreboard page
+  toggles("GameSource", 3)                                       -- ESPN, Game Day plugin, Pins
+  textField("EspnTeam"); textField("GameDayName"); textIndicator("SourceStatus")
+  -- RTA levels from Q-SYS RTA - Band-Pass components: Left only = same bars on both panels
+  textField("LeftRta"); textField("RightRta"); textIndicator("RtaStatus")
+  for _, sideName in ipairs({ "Home", "Away" }) do
+    textField(sideName .. "Team"); textField(sideName .. "Name"); textField(sideName .. "Record"); textField(sideName .. "Score")
+  end
+  toggles("Possession", 3)                                       -- None, Home, Away
+  toggles("GameStatus", 7)                                       -- None, Pregame, Live, Red Zone, Touchdown, Score, Final
+  textField("StatusText"); textIndicator("SendStatus")
+  toggles("ScoreboardOn"); textField("PregameMinutes"); textField("FinalMinutes")
+  led("ScoreboardShowing")
+  -- People page: the HLK-LD2450 radar on the Left board (Follow people)
+  toggles("FollowPeople"); toggles("RadarMirror"); textField("PanelSpacing")
+  textIndicator("RadarStatus"); textIndicator("PeopleCount"); led("PeoplePresent"); led("RadarConnected")
+  add({ Name = "RadarView", ControlType = "Button", ButtonType = "Trigger", Count = 1, UserPin = false })   -- the radar area picture
+  return controls
+end
+
+-- ---------------------------------------------------------------------
+--  Panel layout: the BD Eyes / DMXinator web page's dark theme
+-- ---------------------------------------------------------------------
+local COLORS = {
+  background  = { 13, 14, 16 },
+  panel       = { 22, 24, 28 },
+  raised      = { 29, 32, 37 },
+  line        = { 42, 46, 53 },
+  text        = { 232, 230, 225 },
+  muted       = { 139, 143, 152 },
+  faint       = { 91, 96, 106 },
+  accent      = { 255, 176, 32 },
+  good        = { 61, 220, 132 },
+  warn        = { 255, 159, 28 },
+  bad         = { 255, 90, 95 },
+  field       = { 15, 16, 19 },
+  fieldBorder = { 48, 52, 60 },
+  ledOff      = { 27, 29, 33 },
+}
+local PANEL_WIDTH = 500
+local LAYOUT_SCALE = 1.3   -- drawn at 500 px wide, shown at 650 px (same as the DMXinator plugin)
+local PAGE_HEIGHTS = { Live = 432, Scoreboard = 430, RTA = 196, People = 472 }
+
+function GetControlLayout(props)
+  local layout, graphics = {}, {}
+  local pageIndex = props and props["page_index"] and props["page_index"].Value or 1
+  local currentPage = PAGE_NAMES[pageIndex] or PAGE_NAMES[1]
+  local pageHeight = PAGE_HEIGHTS[currentPage]
+
+  local function box(x, y, width, height, fill, stroke, radius)
+    graphics[#graphics + 1] = { Type = "GroupBox", Text = "", Fill = fill, StrokeColor = stroke or fill, StrokeWidth = stroke and 1 or 0,
+                                CornerRadius = radius or 0, Position = { x, y }, Size = { width, height } }
+  end
+  local function label(text, x, y, width, height, size, color, style, align, font)
+    graphics[#graphics + 1] = { Type = "Text", Text = text, Font = font or "Roboto", FontStyle = style or "Regular", FontSize = size or 8,
+                                Color = color or COLORS.muted, HTextAlign = align or "Left", Position = { x, y }, Size = { width, height } }
+  end
+  local function card(title, subtitle, x, y, width, height)
+    box(x, y, width, height, COLORS.panel, COLORS.line, 7)
+    label(title, x + 9, y + 4, 160, 14, 10, COLORS.text, "Bold")
+    if subtitle then label(subtitle, x + 16 + #title * 6, y + 6, width - 30 - #title * 6, 11, 7, COLORS.muted) end
+  end
+  local function heading(text, x, y, width) label(text, x, y, width or 200, 10, 7, COLORS.muted, "Medium") end
+  local function divider(y) box(17, y, 466, 1, COLORS.line) end
+  -- Read-only text in a filled box of its surface's color: the theme picks contrasting text
+  local function display(name, prettyName, x, y, width, height, size, style, align, font, surface)
+    layout[name] = { PrettyName = prettyName, Style = "Text", TextBoxStyle = "Normal", IsReadOnly = true,
+                     StrokeWidth = 0, StrokeColor = surface or COLORS.panel, CornerRadius = 0, Margin = 0, Padding = 0,
+                     Font = font or "Roboto", FontStyle = style or "Regular", FontSize = size or 8, Color = surface or COLORS.panel,
+                     HTextAlign = align or "Left", WordWrap = true, Position = { x, y }, Size = { width, height } }
+  end
+  local function field(name, prettyName, x, y, width)
+    layout[name] = { PrettyName = prettyName, Style = "Text", TextBoxStyle = "Normal", Color = COLORS.field, StrokeColor = COLORS.fieldBorder,
+                     StrokeWidth = 1, CornerRadius = 4, Font = "Roboto Mono", FontSize = 9, HTextAlign = "Left", Margin = 1, Padding = 3,
+                     Position = { x, y }, Size = { width, 18 } }
+  end
+  local function labeledField(caption, name, prettyName, x, y, width)
+    label(caption, x, y, math.min(width + 60, 492 - x), 10, 7)
+    field(name, prettyName, x, y + 11, width)
+  end
+  local function ledAt(name, prettyName, x, y, size, onColor)
+    layout[name] = { PrettyName = prettyName, Style = "Led", Color = onColor or COLORS.accent, OffColor = COLORS.ledOff,
+                     UnlinkOffColor = true, StrokeWidth = 0, Margin = 0, Position = { x, y }, Size = { size, size } }
+  end
+  local function button(name, prettyName, legend, x, y, width, height, buttonStyle, onColor, offColor)
+    layout[name] = { PrettyName = prettyName, Style = "Button", ButtonStyle = buttonStyle or "Toggle", ButtonVisualStyle = "Flat",
+                     Legend = legend, Color = onColor or COLORS.accent, OffColor = offColor or COLORS.field, UnlinkOffColor = true,
+                     CornerRadius = 4, StrokeWidth = 0, Font = "Roboto", FontStyle = "Medium", FontSize = 8, Margin = 0,
+                     Position = { x, y }, Size = { width, height or 18 } }
+  end
+  local function action(name, prettyName, legend, x, y, width, color)
+    button(name, prettyName, legend, x, y, width, 18, "Trigger", color or COLORS.raised, color or COLORS.raised)
+  end
+  local function segmented(name, prettyName, legends, x, y, segmentWidth)
+    box(x, y, #legends * (segmentWidth + 2) + 2, 22, COLORS.field, COLORS.fieldBorder, 5)
+    for index, legend in ipairs(legends) do
+      button(name .. " " .. index, prettyName .. "~" .. legend, legend, x + 2 + (index - 1) * (segmentWidth + 2), y + 2, segmentWidth, 18)
+    end
+  end
+  local function fader(name, prettyName, x, y, width)
+    layout[name] = { PrettyName = prettyName, Style = "Fader", ShowTextbox = true, Color = COLORS.accent, Position = { x, y }, Size = { width, 16 } }
+  end
+
+  -- ---- Header (every page) ----
+  box(0, 0, PANEL_WIDTH, pageHeight, COLORS.background)
+  box(8, 7, 8, 8, COLORS.accent, nil, 4)   -- brand dot
+  label("BD Eyes", 20, 2, 60, 16, 11, COLORS.text, "Bold")
+  label("- By TomTek Designs", 70, 5, 100, 12, 8, COLORS.muted)
+  label("Left board IP", 228, 7, 60, 10, 7)
+  field("IPAddress", "Connection~Left Board IP Address", 284, 3, 108)
+  box(399, 3, 93, 18, COLORS.background, COLORS.line, 9)
+  ledAt("Connected", "Connection~Connected", 406, 9, 6, COLORS.good)
+  display("ConnectionStatus", "Connection~Status", 415, 5, 75, 14, 8, "Regular", "Left", "Roboto Mono", COLORS.background)
+  display("Hostname", "Connection~Hostname", 8, 26, 180, 12, 7, "Regular", "Left", "Roboto Mono", COLORS.background)
+  display("Side", "Connection~Side", 190, 26, 302, 12, 7, "Regular", "Right", nil, COLORS.background)
+  box(0, 46, PANEL_WIDTH, 1, COLORS.line)
+
+  local function footer(y)
+    display("Firmware", "Device~Firmware", 8, y, 190, 10, 7, "Regular", "Left", "Roboto Mono", COLORS.background)
+    display("ScriptVersion", "Device~Script Version", 200, y, 100, 10, 7, "Regular", "Center", "Roboto Mono", COLORS.background)
+    label("BD Eyes - By TomTek Designs", 300, y, 192, 10, 7, COLORS.faint, "Regular", "Right")
+  end
+
+  if currentPage == "Live" then
+    card("Live output", "Both panels, from the Left board", 8, 52, 484, 146)
+    local tileTitles = { { "Look", "SHOWING" }, { "Network", "NETWORK" }, { "Audio", "NETWORK AUDIO" },
+                         { "Right", "RIGHT PANEL" }, { "Panel", "MATRIX DISPLAY" }, { "Uptime", "UPTIME" } }
+    local tileWidth, tileHeight = 152, 56
+    for tileIndex, tile in ipairs(tileTitles) do
+      local tileX = 17 + ((tileIndex - 1) % 3) * (tileWidth + 5)
+      local tileY = 74 + math.floor((tileIndex - 1) / 3) * (tileHeight + 5)
+      box(tileX, tileY, tileWidth, tileHeight, COLORS.raised, COLORS.line, 5)
+      label(tile[2], tileX + 6, tileY + 4, tileWidth - 12, 10, 7, COLORS.muted, "Medium")
+      display(tile[1] .. "Value", "Live~" .. tile[1] .. " Value", tileX + 5, tileY + 15, tileWidth - 10, 16, 11, "Bold", "Left", "Roboto Mono", COLORS.raised)
+      display(tile[1] .. "Detail", "Live~" .. tile[1] .. " Detail", tileX + 5, tileY + 32, tileWidth - 10, 22, 7, "Regular", "Left", "Roboto Mono", COLORS.raised)
+    end
+
+    card("Content", "The first ready look in the priority list shows", 8, 204, 484, 152)
+    for slotNumber = 1, 3 do
+      local slotX = 17 + (slotNumber - 1) * 120
+      label("Priority " .. slotNumber, slotX, 224, 80, 10, 7)
+      layout["Priority" .. slotNumber] = { PrettyName = "Content~Priority " .. slotNumber, Style = "ComboBox", Font = "Roboto Mono",
+                                           FontSize = 9, Position = { slotX, 235 }, Size = { 112, 18 } }
+    end
+    display("ContentStatus", "Content~Showing", 377, 224, 107, 30, 7)
+    label("Look by hand (lasts until the list changes its mind)", 17, 259, 300, 10, 7)
+    segmented("Look", "Content~Look", { "Eyes", "Images", "Scoreboard", "RTA Spectrum", "Flag" }, 17, 270, 58)
+    action("LookAuto", "Content~Back To Priority List", "Back to list", 329, 272, 74)
+    label("Brightness", 17, 298, 80, 10, 7)
+    fader("Brightness", "Content~Brightness", 17, 311, 140)
+    label("Eye style", 165, 298, 80, 10, 7)
+    layout["EyeStyle"] = { PrettyName = "Content~Eye Style", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
+                           Position = { 165, 309 }, Size = { 120, 18 } }   -- theme colors, so the text reads in light and dark mode
+    action("NextImage", "Content~Next Image", "Next image", 293, 309, 70)
+    action("TestPattern", "Content~Test Pattern", "Test pattern", 369, 309, 70)
+    display("LookStatus", "Content~Status", 17, 334, 467, 16, 7)
+
+    card("Tools", "These act immediately", 8, 362, 484, 50)
+    action("RefreshTeams", "Tools~Refresh Teams From ESPN", "Refresh teams from ESPN", 17, 386, 130)
+    action("Reboot", "Tools~Reboot", "Reboot", 153, 386, 60, COLORS.bad)
+    display("ToolsStatus", "Tools~Status", 219, 384, 265, 24, 7)
+    footer(418)
+
+  elseif currentPage == "Scoreboard" then
+    card("Game data", "Where the Scoreboard gets its game", 8, 52, 484, 98)
+    label("Source", 17, 72, 60, 10, 7)
+    segmented("GameSource", "Game Data~Source", { "ESPN", "Game Day plugin", "Pins" }, 17, 83, 82)
+    label("Team to follow (ESPN)", 283, 72, 120, 10, 7)
+    layout["EspnTeam"] = { PrettyName = "Game Data~ESPN Team", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
+                           Position = { 283, 85 }, Size = { 201, 18 } }   -- theme colors, so the text reads in light and dark mode
+    label("Game Day plugin (its Script Access: All)", 17, 112, 200, 10, 7)
+    layout["GameDayName"] = { PrettyName = "Game Data~Game Day Component Name", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
+                              Position = { 17, 123 }, Size = { 200, 18 } }   -- lists the design's components with NFL in the name or type
+    display("SourceStatus", "Game Data~Status", 225, 113, 259, 32, 7)
+
+    card("Scoreboard", "Home on the Left panel, away on the Right", 8, 156, 484, 196)
+    for sideIndex, sideName in ipairs({ "Home", "Away" }) do
+      local columnX = sideIndex == 1 and 17 or 255
+      heading(sideIndex == 1 and "HOME - LEFT PANEL" or "AWAY - RIGHT PANEL", columnX, 176)
+      labeledField("Team code", sideName .. "Team", "Scoreboard~" .. sideName .. " Team", columnX, 188, 64)
+      labeledField("Score", sideName .. "Score", "Scoreboard~" .. sideName .. " Score", columnX + 72, 188, 48)
+      labeledField("Record", sideName .. "Record", "Scoreboard~" .. sideName .. " Record", columnX + 128, 188, 101)
+      labeledField("Team name", sideName .. "Name", "Scoreboard~" .. sideName .. " Name", columnX, 218, 229)
+    end
+    divider(250)
+    label("Possession", 17, 256, 80, 10, 7)
+    segmented("Possession", "Scoreboard~Possession", { "None", "Home", "Away" }, 17, 267, 52)
+    label("Game status", 17, 293, 80, 10, 7)
+    segmented("GameStatus", "Scoreboard~Game Status", { "None", "Pregame", "Live", "Red Zone", "Touchdown", "Score", "Final" }, 17, 304, 62)
+    labeledField("Status text (bottom line)", "StatusText", "Scoreboard~Status Text", 191, 256, 200)
+    display("SendStatus", "Scoreboard~Send Status", 191, 286, 293, 14, 7)
+    label("Possession and Game status are read from the source; with Pins, set them here.", 17, 332, 466, 10, 7, COLORS.faint)
+
+    card("Scoreboard timing", nil, 8, 358, 484, 52)
+    ledAt("ScoreboardShowing", "Scoreboard~Showing", 160, 365, 6, COLORS.good)
+    button("ScoreboardOn", "Scoreboard~Scoreboard By Hand", "Scoreboard by hand", 17, 384, 110)
+    labeledField("Pregame (min before kickoff)", "PregameMinutes", "Scoreboard~Minutes Before Kickoff", 141, 373, 60)
+    labeledField("Stays after Final (min)", "FinalMinutes", "Scoreboard~Minutes After Final", 300, 373, 60)
+    footer(416)
+  elseif currentPage == "People" then
+    card("Follow people", "The eyes look at people the radar on the Left board sees", 8, 52, 484, 384)
+    button("FollowPeople", "People~Follow People", "Follow people", 17, 81, 110)
+    button("RadarMirror", "People~Radar Mirror", "Swap left / right", 133, 81, 110)
+    labeledField("Panel spacing (mm, centre to centre)", "PanelSpacing", "People~Panel Spacing mm", 255, 70, 70)
+    label("Walk to your right: the eyes should look right. If they look left, turn on Swap left / right.", 17, 104, 467, 10, 7)
+    divider(117)
+    heading("RADAR AREA - 6 m, 120 degrees; a ring every metre, a line every 30 degrees", 17, 122, 467)
+    -- the picture is drawn by the script (a PNG on the button face), 320 x 165 at this size's shape
+    box(17, 134, 466, 240, COLORS.panel, COLORS.line, 5)
+    layout["RadarView"] = { PrettyName = "People~Radar Area", Style = "Button", ButtonStyle = "Trigger", ButtonVisualStyle = "Flat",
+                            Legend = "", Color = COLORS.panel, OffColor = COLORS.panel, UnlinkOffColor = true, StrokeWidth = 0,
+                            CornerRadius = 5, Margin = 0, Position = { 18, 135 }, Size = { 464, 238 } }
+    ledAt("RadarConnected", "People~Radar Connected", 17, 383, 8, COLORS.good)
+    label("Radar", 29, 381, 40, 12, 8, COLORS.text, "Medium")
+    ledAt("PeoplePresent", "People~People Present", 80, 383, 8, COLORS.accent)
+    label("People present", 92, 381, 70, 12, 8, COLORS.text, "Medium")
+    label("People seen", 175, 381, 55, 12, 8, COLORS.text, "Medium")
+    display("PeopleCount", "People~People Count", 232, 381, 30, 12, 9, "Bold", "Left", "Roboto Mono")
+    display("RadarStatus", "People~Status", 17, 398, 467, 34, 7)
+    label("LD2450: TX to IO46, GND to GND (GPIO header); 5 V from the board's supply (header has only 3V3).", 17, 442, 467, 10, 7, COLORS.faint)
+    footer(458)
+  else -- RTA
+    card("RTA from Q-SYS", "Levels from RTA - Band-Pass components, sent to the panels 20 times a second", 8, 52, 484, 110)
+    label("Left RTA (Left only: same bars on both panels)", 17, 72, 230, 10, 7)
+    layout["LeftRta"] = { PrettyName = "RTA~Left RTA", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
+                          Position = { 17, 83 }, Size = { 225, 18 } }
+    label("Right RTA (set for stereo)", 255, 72, 200, 10, 7)
+    layout["RightRta"] = { PrettyName = "RTA~Right RTA", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
+                           Position = { 255, 83 }, Size = { 229, 18 } }
+    label("Lists RTA components with Script Access set. Use the RTA Spectrum in the Content list.", 17, 108, 467, 10, 7)
+    display("RtaStatus", "RTA~Status", 17, 122, 467, 32, 7)
+    footer(182)
+  end
+
+  -- Scale every position, size, font and corner to LAYOUT_SCALE
+  local function scaled(value) return math.floor(value * LAYOUT_SCALE + 0.5) end
+  local function scaleItem(item)
+    local left, top = scaled(item.Position[1]), scaled(item.Position[2])
+    local right, bottom = scaled(item.Position[1] + item.Size[1]), scaled(item.Position[2] + item.Size[2])
+    item.Position, item.Size = { left, top }, { right - left, bottom - top }
+    for _, property in ipairs({ "FontSize", "CornerRadius", "Padding", "Margin" }) do
+      if item[property] then item[property] = scaled(item[property]) end
+    end
+  end
+  for _, item in pairs(layout) do scaleItem(item) end
+  for _, item in ipairs(graphics) do scaleItem(item) end
+  return layout, graphics
+end
+
+if Controls then
+  -- =====================================================================
+  --  BD Eyes controller for Q-SYS  -  By TomTek Designs
+  --  Polls the Left board's /api/status every second, sends looks and
+  --  brightness, and keeps the Scoreboard fed from the chosen source.
+  -- =====================================================================
+  local SCRIPT_VERSION = "1.7.0"          -- bump with PluginInfo.Version
+  local rapidjson = require("rapidjson")
+
+  local SETTINGS = {
+    statusPollSeconds   = 1,
+    requestTimeout      = 4,
+    offlineAfterFailures = 3,
+    editHoldSeconds     = 2,       -- after a change here, polls leave that control alone this long
+    brightnessDelay     = 0.3,     -- brightness is sent (and saved on the board) at most this often
+    confirmSeconds      = 4,       -- Reboot needs a second press within this time
+    gameResendSeconds   = 15,      -- game data is sent again this often (a rebooted board gets it back)
+    scoreHoldSeconds    = 20,      -- Touchdown / Score status is held this long, then back to Live
+    espnLiveSeconds     = 10,      -- ESPN poll while the game is on or in the pregame window
+    espnIdleSeconds     = 300,     -- ESPN poll otherwise (wakes early for the pregame window)
+    gameDayReadSeconds  = 5,       -- backup read; changes arrive through EventHandlers
+    espnUrl             = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard",
+  }
+
+  -- Look buttons left to right -> board mode numbers (0 Images, 1 Eyes, 2 Spectrum, 3 Scoreboard)
+  local LOOK_MODES = { 1, 0, 3, 2, 4 }
+  local MODE_NAMES = { [0] = "Images", [1] = "Eyes", [2] = "RTA Spectrum", [3] = "Scoreboard", [4] = "Flag" }
+  -- Content priority choices and the board's look numbers (4 = empty slot)
+  local PRIORITY_CHOICES = { "Scoreboard", "RTA Spectrum", "Eyes", "Images", "Flag", "None" }
+  local PRIORITY_VALUES  = { 3, 2, 1, 0, 4, 5 }
+  local EYE_STYLES = { "Classic", "Bette Davis", "Cleopatra", "Sexy", "Cartoon" }   -- board eyeStyle 0..4
+  local STATUS_KEYS = { "none", "pregame", "live", "redzone", "touchdown", "score", "final" }   -- GameStatus buttons 1..7
+  local STATUS_LABELS = { none = "None", pregame = "Pregame", live = "Game Live", redzone = "Red Zone",
+                          touchdown = "Touchdown", score = "Score", final = "Final" }
+  local POSSESSION_KEYS = { "none", "home", "away" }                                           -- Possession buttons 1..3
+  local NFL_TEAMS = { "ARI", "ATL", "BAL", "BUF", "CAR", "CHI", "CIN", "CLE", "DAL", "DEN", "DET", "GB", "HOU", "IND",
+                      "JAX", "KC", "LAC", "LAR", "LV", "MIA", "MIN", "NE", "NO", "NYG", "NYJ", "PHI", "PIT", "SEA",
+                      "SF", "TB", "TEN", "WSH" }
+
+  -- ---------------------------------------------------------------------
+  --  Control helpers (any control may be missing; groups or singles)
+  -- ---------------------------------------------------------------------
+  local ui = {}
+  function ui.isGroup(found) return type(found) == "table" and found[1] ~= nil end
+  function ui.control(name)
+    local found = Controls[name]
+    if ui.isGroup(found) then return found[1] end
+    return found
+  end
+  function ui.group(name)
+    local found = Controls[name]
+    if found == nil then return {} end
+    if ui.isGroup(found) then return found end
+    return { found }
+  end
+  function ui.text(name)
+    local target = ui.control(name)
+    return target and target.String or ""
+  end
+  function ui.setText(name, text)
+    local target = ui.control(name)
+    text = text or ""
+    if target and target.String ~= text then target.String = text end
+  end
+  function ui.setBoolean(name, isOn)
+    local target = ui.control(name)
+    if target and target.Boolean ~= isOn then target.Boolean = isOn end
+  end
+  function ui.select(name, selectedIndex)
+    for buttonIndex, button in ipairs(ui.group(name)) do
+      local isOn = buttonIndex == selectedIndex
+      if button.Boolean ~= isOn then button.Boolean = isOn end
+    end
+  end
+  function ui.selected(name)
+    for buttonIndex, button in ipairs(ui.group(name)) do
+      if button.Boolean then return buttonIndex end
+    end
+    return nil
+  end
+  function ui.setDisabled(name, isDisabled)
+    for _, target in ipairs(ui.group(name)) do
+      if target.IsDisabled ~= isDisabled then target.IsDisabled = isDisabled end
+    end
+  end
+  function ui.number(name, fallback)
+    return tonumber((ui.text(name):gsub("%s", ""))) or fallback
+  end
+
+  local function indexOf(list, wanted)
+    for index, value in ipairs(list) do if value == wanted then return index end end
+    return nil
+  end
+
+  local function trimmed(text) return (tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+
+  local function log(message) print("[BD Eyes] " .. message) end
+
+  local function nowSeconds()
+    if Timer.Now then return Timer.Now() end
+    return os.time()
+  end
+
+  local held = {}
+  local function holdControl(name) held[name] = nowSeconds() + SETTINGS.editHoldSeconds end
+  local function isHeld(name) return held[name] ~= nil and nowSeconds() < held[name] end
+
+  -- ---------------------------------------------------------------------
+  --  HTTP to the Left board
+  -- ---------------------------------------------------------------------
+  local http = {}
+  function http.baseUrl()
+    local text = ui.text("IPAddress"):gsub("%s", ""):gsub("/+$", "")
+    if text == "" then return nil end
+    if not text:find("^https?://") then text = "http://" .. text end
+    return text
+  end
+  function http.urlEncode(text)
+    return (tostring(text):gsub("[^%w%-%._~]", function(character) return string.format("%%%02X", string.byte(character)) end))
+  end
+  function http.formBody(fields)
+    local parts = {}
+    for _, pair in ipairs(fields) do
+      local value = pair[2]
+      if type(value) == "number" and value == math.floor(value) then value = string.format("%d", value) end
+      parts[#parts + 1] = http.urlEncode(pair[1]) .. "=" .. http.urlEncode(tostring(value))
+    end
+    return table.concat(parts, "&")
+  end
+  function http.decode(text)
+    if type(text) ~= "string" or text == "" then return nil end
+    local ok, decoded = pcall(rapidjson.decode, text)
+    if ok and type(decoded) == "table" then return decoded end
+    return nil
+  end
+  -- onReply(httpCode, decodedJsonOrNil); code 0 = no answer
+  function http.get(url, onReply, timeout)
+    HttpClient.Download {
+      Url = url,
+      Timeout = timeout or SETTINGS.requestTimeout,
+      EventHandler = function(_, code, data) onReply(tonumber(code) or 0, http.decode(data)) end,
+    }
+  end
+  function http.post(path, fields, onReply, timeout)
+    local url = http.baseUrl()
+    if not url then if onReply then onReply(0, nil) end return end
+    HttpClient.Upload {
+      Url = url .. path,
+      Method = "POST",
+      Headers = { ["Content-Type"] = "application/x-www-form-urlencoded" },
+      Data = http.formBody(fields or {}),
+      Timeout = timeout or SETTINGS.requestTimeout,
+      EventHandler = function(_, code, data)
+        local numericCode = tonumber(code) or 0
+        local reply = http.decode(data)
+        if numericCode ~= 200 or (reply and reply.ok == false) then
+          log("POST " .. path .. " failed: " .. (reply and reply.error or ("HTTP " .. numericCode)))
+        end
+        if onReply then onReply(numericCode, reply) end
+      end,
+    }
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Board status (Live page)
+  -- ---------------------------------------------------------------------
+  local board = { online = false, failures = 0, busy = false, status = nil }
+  local radar = { busy = false, lastKey = nil, connected = false }   -- People page radar area
+
+  local function formatUptime(totalSeconds)
+    local days, hours = math.floor(totalSeconds / 86400), math.floor(totalSeconds % 86400 / 3600)
+    local minutes = math.floor(totalSeconds % 3600 / 60)
+    if days > 0 then return string.format("%dd %02dh", days, hours) end
+    if hours > 0 then return string.format("%dh %02dm", hours, minutes) end
+    return string.format("%dm %02ds", minutes, math.floor(totalSeconds % 60))
+  end
+
+  local function showOffline(reason)
+    board.online = false
+    ui.setBoolean("Connected", false)
+    ui.setText("ConnectionStatus", reason)
+    for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime" }) do ui.setText(tile .. "Value", "-") end
+  end
+
+  local function renderStatus(status)
+    board.status = status
+    ui.setBoolean("Connected", true)
+    ui.setText("ConnectionStatus", "online")
+    ui.setText("Hostname", status.hostname or "")
+    ui.setText("Firmware", "Firmware " .. tostring(status.version or "?") .. " - " .. tostring(status.board or ""))
+    local isLeft = status.side == 0
+    ui.setText("Side", isLeft and "Left board (leads the pair)" or "This is the RIGHT board: type the Left board's IP")
+
+    local selectedMode = tonumber(status.mode) or 1
+    local shownMode = tonumber(status.activeMode) or selectedMode
+    local eyeStyleName = EYE_STYLES[(tonumber(status.eyeStyle) or 0) + 1] or "Classic"
+    if not isHeld("EyeStyle") then ui.setText("EyeStyle", eyeStyleName) end
+    ui.setText("LookValue", MODE_NAMES[shownMode] or "?")
+    local lookDetail = ""
+    if shownMode == 1 then lookDetail = eyeStyleName .. " eyes"
+    elseif shownMode == 0 and (status.currentImage or "") ~= "" then lookDetail = tostring(status.currentImage)
+    elseif shownMode == 3 and status.game then
+      local game = status.game
+      if (game.home or "") ~= "" or (game.away or "") ~= "" then
+        lookDetail = string.format("%s %d - %s %d", game.home or "", tonumber(game.homeScore) or 0, game.away or "", tonumber(game.awayScore) or 0)
+      else lookDetail = "No game data" end
+    end
+    ui.setText("LookDetail", lookDetail)
+    if not isHeld("Look") then ui.select("Look", indexOf(LOOK_MODES, selectedMode)) end
+    ui.setBoolean("ScoreboardShowing", shownMode == 3)
+    local manualLook = tonumber(status.manualLook) or -1
+    if not isHeld("ScoreboardOn") then ui.setBoolean("ScoreboardOn", manualLook == 3) end
+
+    -- Content priority list: each slot's look, which one shows and why
+    local rtaListed = false
+    local slotStates = type(status.priorityStatus) == "table" and status.priorityStatus or {}
+    for slotNumber = 1, 3 do
+      local slotState = slotStates[slotNumber]
+      local look = slotState and tonumber(slotState.look)
+      if look then
+        rtaListed = rtaListed or look == 2
+        local choiceIndex = indexOf(PRIORITY_VALUES, look)
+        if choiceIndex and not isHeld("Priority" .. slotNumber) then ui.setText("Priority" .. slotNumber, PRIORITY_CHOICES[choiceIndex]) end
+      end
+    end
+    local prioritySlot = tonumber(status.prioritySlot) or 0
+    local shownName = MODE_NAMES[shownMode] or "?"
+    local shownState = prioritySlot > 0 and slotStates[prioritySlot]
+    if manualLook >= 0 then
+      ui.setText("ContentStatus", shownName .. " by hand\nBack to list when it changes")
+    elseif prioritySlot > 0 then
+      ui.setText("ContentStatus", shownName .. " - priority " .. prioritySlot .. "\n" .. tostring(shownState and shownState.detail or ""))
+    else
+      ui.setText("ContentStatus", shownName .. "\nNothing ready: last in list")
+    end
+    if not isHeld("FinalMinutes") and tonumber(status.finalHoldMinutes) then ui.setText("FinalMinutes", tostring(status.finalHoldMinutes)) end
+
+    -- Follow people (radar on the Left board)
+    if not isHeld("FollowPeople") then ui.setBoolean("FollowPeople", status.followPeople == true) end
+    if not isHeld("RadarMirror") and status.radarMirror ~= nil then ui.setBoolean("RadarMirror", status.radarMirror == true) end
+    if not isHeld("PanelSpacing") and tonumber(status.panelSpacingMm) then ui.setText("PanelSpacing", tostring(math.floor(status.panelSpacingMm))) end
+    local radarConnected = status.radarConnected == true
+    radar.connected = radarConnected
+    local peopleSeen = radarConnected and (tonumber(status.radarPeople) or 0) or 0
+    ui.setBoolean("RadarConnected", radarConnected)
+    ui.setBoolean("PeoplePresent", peopleSeen > 0)
+    ui.setText("PeopleCount", tostring(peopleSeen))
+    local radarText
+    if status.radarConnected == nil then
+      radarText = "This firmware has no radar support (needs 2.2.0 or later)"
+    elseif not radarConnected then
+      radarText = (tonumber(status.radarFrames) or 0) > 0 and "No radar data for 2 s (it was sending - check the wiring)"
+        or "No radar data - check TX on IO46, GND on the header's GND, and 5 V power (not 3V3)"
+    else
+      radarText = "Radar connected - " .. (peopleSeen == 0 and "no one seen" or (peopleSeen .. (peopleSeen == 1 and " person" or " people") .. " seen"))
+      if status.radarFollowing then
+        local sideMeters = math.abs(tonumber(status.radarFollowX) or 0) / 1000
+        radarText = radarText .. string.format("\nFollowing someone %.1f m out, %s", (tonumber(status.radarFollowY) or 0) / 1000,
+          sideMeters < 0.15 and "straight ahead" or string.format("%.1f m to the %s", sideMeters, (tonumber(status.radarFollowX) or 0) > 0 and "right" or "left"))
+      elseif status.followPeople == false then
+        radarText = radarText .. "\nFollow people is off"
+      end
+    end
+    ui.setText("RadarStatus", radarText)
+
+    ui.setText("NetworkValue", tostring(status.network or "-"))
+    local networkDetail = tostring(status.ip or "")
+    if status.network == "Ethernet" and tonumber(status.linkSpeed) and status.linkSpeed > 0 then networkDetail = networkDetail .. "  " .. status.linkSpeed .. " Mbps"
+    elseif status.network == "WiFi" then networkDetail = networkDetail .. "  " .. tostring(status.ssid or "") .. " " .. tostring(status.rssi or "") .. " dBm" end
+    ui.setText("NetworkDetail", networkDetail)
+
+    local packets = tonumber(status.audioPackets) or 0
+    if not rtaListed and shownMode ~= 2 then
+      ui.setText("AudioValue", "Not used")
+      ui.setText("AudioDetail", tostring(status.aesGroup or "") .. ":" .. tostring(status.aesPort or ""))
+    elseif packets > 0 then
+      ui.setText("AudioValue", string.format("%d dBFS", tonumber(status.audioPeakDb) or -90))
+      ui.setText("AudioDetail", string.format("%d pkt/s  %d ch  %s", packets, tonumber(status.audioChannels) or 0, tostring(status.aesGroup or "")))
+    else
+      ui.setText("AudioValue", "No signal")
+      ui.setText("AudioDetail", "Waiting on " .. tostring(status.aesGroup or "") .. ":" .. tostring(status.aesPort or ""))
+    end
+
+    ui.setText("RightValue", status.peerOnline and "Following" or "Not found")
+    ui.setText("RightDetail", status.peerOnline and tostring(status.peerIp or "") or "No sync packets from the Right board")
+    ui.setText("PanelValue", string.format("%dx%d", tonumber(status.width) or 0, tonumber(status.height) or 0))
+    ui.setText("PanelDetail", tostring(status.panelModelName or "") .. "  1/" .. tostring(status.activeScan or "?"))
+    ui.setText("UptimeValue", formatUptime(tonumber(status.uptimeSeconds) or 0))
+    ui.setText("UptimeDetail", string.format("%d teams saved  %d KB free", tonumber(status.teamCount) or 0,
+               math.floor(((tonumber(status.totalBytes) or 0) - (tonumber(status.usedBytes) or 0)) / 1024)))
+    if not isHeld("Brightness") then
+      local brightnessControl = ui.control("Brightness")
+      local percent = math.floor((tonumber(status.brightness) or 0) * 100 / 255 + 0.5)
+      if brightnessControl and math.abs(brightnessControl.Value - percent) >= 1 then brightnessControl.Value = percent end
+    end
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Radar area picture for the People page: the LD2450's 120 degree, 6 m fan
+  --  with a ring every metre and a line every 30 degrees, each person a
+  --  numbered dot in their own colour with a short trail, the followed one
+  --  ringed. Drawn into a small palette image and shown on a button as a PNG
+  --  (Legend IconData, the way the NFL Game Day Controller shows team logos).
+  -- ---------------------------------------------------------------------
+  local radarView = (function()
+    local VIEW_WIDTH, VIEW_HEIGHT = 320, 165
+    local RANGE_MM = 6000
+    local ORIGIN_X, ORIGIN_Y = VIEW_WIDTH / 2, 13
+    local SCALE = (VIEW_HEIGHT - ORIGIN_Y - 6) / RANGE_MM          -- pixels per mm
+    local PALETTE = {
+      [0]  = { 22, 24, 28 },    -- background (the page's panel colour)
+      [1]  = { 38, 35, 30 },    -- inside the fan
+      [2]  = { 62, 66, 74 },    -- metre rings, 30 degree lines
+      [3]  = { 125, 129, 138 }, -- 6 m edge, centre line, panels, numbers
+      [4]  = { 255, 176, 32 },  -- the radar
+      [5]  = { 61, 220, 132 },  -- person 1
+      [6]  = { 255, 176, 32 },  -- person 2
+      [7]  = { 44, 140, 255 },  -- person 3
+      [8]  = { 232, 230, 225 }, -- ring round the followed person
+      [9]  = { 13, 14, 16 },    -- number on a dot
+      [10] = { 30, 95, 64 },    -- trail 1
+      [11] = { 110, 78, 22 },   -- trail 2
+      [12] = { 26, 66, 115 },   -- trail 3
+    }
+    local PERSON_COLORS, TRAIL_COLORS = { 5, 6, 7 }, { 10, 11, 12 }
+    -- 3 x 5 digits for the metre marks and the dot numbers
+    local DIGITS = {
+      ["1"] = { "010", "110", "010", "010", "111" }, ["2"] = { "111", "001", "111", "100", "111" },
+      ["3"] = { "111", "001", "011", "001", "111" }, ["4"] = { "101", "101", "111", "001", "001" },
+      ["5"] = { "111", "100", "111", "001", "111" }, ["6"] = { "111", "100", "111", "101", "111" },
+      ["m"] = { "000", "000", "110", "111", "101" },
+    }
+
+    local background = nil
+    local pixels = {}
+    local trails = { {}, {}, {} }
+
+    local function setPixel(target, x, y, colorIndex)
+      x, y = math.floor(x + 0.5), math.floor(y + 0.5)
+      if x >= 0 and x < VIEW_WIDTH and y >= 0 and y < VIEW_HEIGHT then target[y * VIEW_WIDTH + x + 1] = colorIndex end
+    end
+    local function drawText(target, text, x, y, colorIndex)
+      for charIndex = 1, #text do
+        local rows = DIGITS[text:sub(charIndex, charIndex)]
+        if rows then
+          for rowIndex = 1, 5 do
+            for columnIndex = 1, 3 do
+              if rows[rowIndex]:sub(columnIndex, columnIndex) == "1" then setPixel(target, x + columnIndex - 1, y + rowIndex - 1, colorIndex) end
+            end
+          end
+        end
+        x = x + 4
+      end
+    end
+    local function fillDisc(target, centerX, centerY, radius, colorIndex)
+      for offsetY = -radius, radius do
+        for offsetX = -radius, radius do
+          if offsetX * offsetX + offsetY * offsetY <= radius * radius + radius then setPixel(target, centerX + offsetX, centerY + offsetY, colorIndex) end
+        end
+      end
+    end
+    local function drawCircle(target, centerX, centerY, radius, colorIndex)
+      local steps = math.ceil(radius * 8)
+      for step = 0, steps - 1 do
+        local angle = step / steps * 2 * math.pi
+        setPixel(target, centerX + math.cos(angle) * radius, centerY + math.sin(angle) * radius, colorIndex)
+      end
+    end
+    local function drawLine(target, fromX, fromY, toX, toY, colorIndex)
+      local steps = math.max(1, math.ceil(math.max(math.abs(toX - fromX), math.abs(toY - fromY))))
+      for step = 0, steps do
+        setPixel(target, fromX + (toX - fromX) * step / steps, fromY + (toY - fromY) * step / steps, colorIndex)
+      end
+    end
+
+    -- The fan, rings, lines, panels and radar never change: drawn once
+    local function buildBackground()
+      background = {}
+      local metrePixels = 1000 * SCALE
+      local fanLimit = math.rad(60)
+      for y = 0, VIEW_HEIGHT - 1 do
+        for x = 0, VIEW_WIDTH - 1 do
+          local offsetX, offsetY = x - ORIGIN_X, y - ORIGIN_Y
+          local radius = math.sqrt(offsetX * offsetX + offsetY * offsetY)
+          local colorIndex = 0
+          if offsetY > 0 and math.abs(math.atan(offsetX, offsetY)) <= fanLimit and radius <= RANGE_MM * SCALE then
+            colorIndex = 1
+            local nearestRing = math.floor(radius / metrePixels + 0.5)
+            local ringGap = math.abs(radius - nearestRing * metrePixels)
+            if nearestRing >= 1 and nearestRing <= 5 and ringGap < 0.5 and (math.floor(math.deg(math.atan(offsetX, offsetY)) / 3) % 2 == 0) then
+              colorIndex = 2   -- dashed metre ring
+            end
+          end
+          background[y * VIEW_WIDTH + x + 1] = colorIndex
+        end
+      end
+      -- 6 m edge
+      local steps = 600
+      for step = 0, steps do
+        local angle = math.rad(-60 + 120 * step / steps)
+        setPixel(background, ORIGIN_X + math.sin(angle) * RANGE_MM * SCALE, ORIGIN_Y + math.cos(angle) * RANGE_MM * SCALE, 3)
+      end
+      -- a line every 30 degrees (centre brighter)
+      for _, degrees in ipairs({ -60, -30, 0, 30, 60 }) do
+        local angle = math.rad(degrees)
+        drawLine(background, ORIGIN_X, ORIGIN_Y, ORIGIN_X + math.sin(angle) * RANGE_MM * SCALE, ORIGIN_Y + math.cos(angle) * RANGE_MM * SCALE,
+                 degrees == 0 and 3 or 2)
+      end
+      -- metre marks down the middle
+      for metres = 1, 6 do drawText(background, metres .. "m", ORIGIN_X + 3, ORIGIN_Y + metres * metrePixels - 6, 3) end
+      -- the panels (Left on the left, as seen facing them) and the radar between them
+      for x = -42, -14 do for y = 2, 4 do setPixel(background, ORIGIN_X + x, y, 3) end end
+      for x = 14, 42 do for y = 2, 4 do setPixel(background, ORIGIN_X + x, y, 3) end end
+      for x = -3, 3 do for y = 1, 5 do setPixel(background, ORIGIN_X + x, y, 4) end end
+    end
+
+    -- ---- PNG writer: 8-bit palette image, zlib with fixed-Huffman deflate ----
+    local CRC_TABLE = {}
+    for tableIndex = 0, 255 do
+      local crcValue = tableIndex
+      for _ = 1, 8 do crcValue = (crcValue & 1) == 1 and (0xEDB88320 ~ (crcValue >> 1)) or (crcValue >> 1) end
+      CRC_TABLE[tableIndex] = crcValue
+    end
+    local function crc32(text)
+      local crcValue = 0xFFFFFFFF
+      for byteIndex = 1, #text do crcValue = CRC_TABLE[(crcValue ~ text:byte(byteIndex)) & 0xFF] ~ (crcValue >> 8) end
+      return crcValue ~ 0xFFFFFFFF
+    end
+    local function bigEndian32(value) return string.char((value >> 24) & 0xFF, (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF) end
+    local function chunk(chunkType, data) return bigEndian32(#data) .. chunkType .. data .. bigEndian32(crc32(chunkType .. data)) end
+
+    local LENGTH_BASE  = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }
+    local LENGTH_EXTRA = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }
+    local DISTANCE_BASE  = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
+                             4097, 6145, 8193, 12289, 16385, 24577 }
+    local DISTANCE_EXTRA = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 }
+    local function reverseBits(value, bitCount)
+      local reversed = 0
+      for _ = 1, bitCount do reversed = (reversed << 1) | (value & 1) value = value >> 1 end
+      return reversed
+    end
+    -- fixed literal/length codes (RFC 1951 3.2.6), bit-reversed for an LSB-first stream
+    local FIXED_CODE, FIXED_LENGTH = {}, {}
+    for symbol = 0, 287 do
+      local code, bitCount
+      if symbol <= 143 then code, bitCount = 0x30 + symbol, 8
+      elseif symbol <= 255 then code, bitCount = 0x190 + symbol - 144, 9
+      elseif symbol <= 279 then code, bitCount = symbol - 256, 7
+      else code, bitCount = 0xC0 + symbol - 280, 8 end
+      FIXED_CODE[symbol], FIXED_LENGTH[symbol] = reverseBits(code, bitCount), bitCount
+    end
+    local DISTANCE_CODE = {}
+    for symbol = 0, 29 do DISTANCE_CODE[symbol] = reverseBits(symbol, 5) end
+
+    local function deflateFixed(data)   -- data: table of byte values
+      local output, bitBuffer, bitCount = {}, 0, 0
+      local function writeBits(value, count)
+        bitBuffer = bitBuffer | (value << bitCount)
+        bitCount = bitCount + count
+        while bitCount >= 8 do
+          output[#output + 1] = string.char(bitBuffer & 0xFF)
+          bitBuffer, bitCount = bitBuffer >> 8, bitCount - 8
+        end
+      end
+      local function writeSymbol(symbol) writeBits(FIXED_CODE[symbol], FIXED_LENGTH[symbol]) end
+      local function writeMatch(length, distance)
+        local lengthIndex = #LENGTH_BASE
+        while LENGTH_BASE[lengthIndex] > length do lengthIndex = lengthIndex - 1 end
+        writeSymbol(256 + lengthIndex)
+        if LENGTH_EXTRA[lengthIndex] > 0 then writeBits(length - LENGTH_BASE[lengthIndex], LENGTH_EXTRA[lengthIndex]) end
+        local distanceIndex = #DISTANCE_BASE
+        while DISTANCE_BASE[distanceIndex] > distance do distanceIndex = distanceIndex - 1 end
+        writeBits(DISTANCE_CODE[distanceIndex - 1], 5)
+        if DISTANCE_EXTRA[distanceIndex] > 0 then writeBits(distance - DISTANCE_BASE[distanceIndex], DISTANCE_EXTRA[distanceIndex]) end
+      end
+      writeBits(1, 1)   -- last block
+      writeBits(1, 2)   -- fixed Huffman codes
+      local rowLength = VIEW_WIDTH + 1
+      local dataLength, position = #data, 1
+      while position <= dataLength do
+        local maxLength = math.min(258, dataLength - position + 1)
+        -- the byte before repeated (distance 1), or the row above (distance rowLength)
+        local runLength = 0
+        if position > 1 then
+          local previous = data[position - 1]
+          while runLength < maxLength and data[position + runLength] == previous do runLength = runLength + 1 end
+        end
+        local rowRunLength = 0
+        if position > rowLength then
+          while rowRunLength < maxLength and data[position + rowRunLength] == data[position + rowRunLength - rowLength] do rowRunLength = rowRunLength + 1 end
+        end
+        if rowRunLength >= 3 and rowRunLength > runLength then
+          writeMatch(rowRunLength, rowLength)
+          position = position + rowRunLength
+        elseif runLength >= 3 then
+          writeMatch(runLength, 1)
+          position = position + runLength
+        else
+          writeSymbol(data[position])
+          position = position + 1
+        end
+      end
+      writeSymbol(256)   -- end of block
+      if bitCount > 0 then writeBits(0, 8 - bitCount) end
+      return table.concat(output)
+    end
+
+    local function adler32(data)
+      local sumA, sumB = 1, 0
+      for index = 1, #data do
+        sumA = (sumA + data[index]) % 65521
+        sumB = (sumB + sumA) % 65521
+      end
+      return (sumB << 16) | sumA
+    end
+
+    local function encodePng(image)
+      local rows = {}
+      for y = 0, VIEW_HEIGHT - 1 do
+        rows[#rows + 1] = 0   -- filter: none
+        local rowStart = y * VIEW_WIDTH
+        for x = 1, VIEW_WIDTH do rows[#rows + 1] = image[rowStart + x] end
+      end
+      local paletteBytes = {}
+      for colorIndex = 0, #PALETTE do
+        local color = PALETTE[colorIndex]
+        paletteBytes[#paletteBytes + 1] = string.char(color[1], color[2], color[3])
+      end
+      local header = bigEndian32(VIEW_WIDTH) .. bigEndian32(VIEW_HEIGHT) .. string.char(8, 3, 0, 0, 0)
+      local zlibData = string.char(0x78, 0x01) .. deflateFixed(rows) .. bigEndian32(adler32(rows))
+      return "\137PNG\r\n\26\n" .. chunk("IHDR", header) .. chunk("PLTE", table.concat(paletteBytes)) ..
+             chunk("IDAT", zlibData) .. chunk("IEND", "")
+    end
+
+    local BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local function base64(text)
+      if Crypto and Crypto.Base64Encode then return Crypto.Base64Encode(text) end
+      local encoded = {}
+      for index = 1, #text, 3 do
+        local first, second, third = text:byte(index, index + 2)
+        local combined = (first << 16) | ((second or 0) << 8) | (third or 0)
+        for part = 0, 3 do
+          if index + part - 1 > #text then encoded[#encoded + 1] = "="
+          else
+            local sextet = (combined >> (18 - part * 6)) & 63
+            encoded[#encoded + 1] = BASE64_CHARS:sub(sextet + 1, sextet + 1)
+          end
+        end
+      end
+      return table.concat(encoded)
+    end
+
+    -- people: { {x, y, speed}, ... } in mm (x to the right as seen facing the panels);
+    -- follow: {x, y} or nil. Returns the PNG as base64.
+    local function render(people, follow)
+      if not background then buildBackground() end
+      table.move(background, 1, #background, 1, pixels)
+      local function toView(point) return ORIGIN_X + point[1] * SCALE, ORIGIN_Y + point[2] * SCALE end
+      for personIndex = 1, 3 do
+        local person = people[personIndex]
+        local trail = trails[personIndex]
+        if person then
+          trail[#trail + 1] = { person[1], person[2] }
+          if #trail > 16 then table.remove(trail, 1) end
+        else
+          trails[personIndex] = {}
+        end
+      end
+      for personIndex = 1, 3 do
+        local trail = trails[personIndex]
+        for trailIndex = 2, #trail do
+          local fromX, fromY = toView(trail[trailIndex - 1])
+          local toX, toY = toView(trail[trailIndex])
+          drawLine(pixels, fromX, fromY, toX, toY, TRAIL_COLORS[personIndex])
+        end
+      end
+      for personIndex, person in ipairs(people) do
+        if personIndex > 3 then break end
+        local dotX, dotY = toView(person)
+        fillDisc(pixels, dotX, dotY, 5, PERSON_COLORS[personIndex])
+        drawText(pixels, tostring(personIndex), math.floor(dotX + 0.5) - 1, math.floor(dotY + 0.5) - 2, 9)
+      end
+      if follow then
+        local ringX, ringY = toView(follow)
+        drawCircle(pixels, ringX, ringY, 8, 8)
+        drawCircle(pixels, ringX, ringY, 8.6, 8)
+      end
+      return base64(encodePng(pixels))
+    end
+
+    return { render = render, width = VIEW_WIDTH, height = VIEW_HEIGHT }
+  end)()
+
+  -- The People page's radar area: read /api/radar 4 times a second while the radar is
+  -- connected, and draw the picture again only when someone moved
+  local function showRadarView(people, follow)
+    local viewControl = ui.control("RadarView")
+    if not viewControl then return end
+    local ok, imageData = pcall(radarView.render, people, follow)
+    if not ok then log("radar view: " .. tostring(imageData)) return end
+    viewControl.Legend = rapidjson.encode({ DrawChrome = false, IconData = imageData })
+  end
+  local function pollRadar()
+    if not radar.connected then
+      if radar.lastKey ~= "none" then radar.lastKey = "none" showRadarView({}, nil) end
+      return
+    end
+    local url = http.baseUrl()
+    if not url or radar.busy then return end
+    radar.busy = true
+    http.get(url .. "/api/radar", function(code, reply)
+      radar.busy = false
+      if code ~= 200 or type(reply) ~= "table" then return end
+      local people, keyParts = {}, {}
+      for personIndex, person in ipairs(type(reply.people) == "table" and reply.people or {}) do
+        if personIndex > 3 then break end
+        local personX, personY = tonumber(person[1]) or 0, tonumber(person[2]) or 0
+        people[personIndex] = { personX, personY, tonumber(person[3]) or 0 }
+        keyParts[#keyParts + 1] = math.floor(personX / 40) .. "," .. math.floor(personY / 40)
+      end
+      local follow = nil
+      if type(reply.follow) == "table" then
+        follow = { tonumber(reply.follow[1]) or 0, tonumber(reply.follow[2]) or 0 }
+        keyParts[#keyParts + 1] = "f" .. math.floor(follow[1] / 40) .. "," .. math.floor(follow[2] / 40)
+      end
+      local viewKey = table.concat(keyParts, ";")
+      if viewKey ~= radar.lastKey then
+        radar.lastKey = viewKey
+        showRadarView(people, follow)
+      end
+    end, 2)
+  end
+
+  local function pollStatus()
+    local url = http.baseUrl()
+    if not url then showOffline("no IP") return end
+    if board.busy then return end
+    board.busy = true
+    http.get(url .. "/api/status", function(code, reply)
+      board.busy = false
+      if code == 200 and reply then
+        board.failures = 0
+        board.online = true
+        renderStatus(reply)
+      else
+        board.failures = board.failures + 1
+        if board.failures >= SETTINGS.offlineAfterFailures then showOffline("offline") end
+      end
+    end)
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Game data: one shape for every source
+  --    { home, away, homeName, awayName, homeRecord, awayRecord,
+  --      homeScore, awayScore, possession = "none"|"home"|"away",
+  --      status = "none"|"pregame"|"live"|"redzone"|"final"|"touchdown"|"score",
+  --      statusText, kickoffEpoch }
+  -- ---------------------------------------------------------------------
+  local game = {
+    current = nil,          -- latest data from the source (before scoring holds)
+    lastScores = nil,       -- { home, away, matchup } to spot scoring
+    scoreHold = nil,        -- { status, team, untilSeconds }
+    lastSentBody = "",
+    lastSentSeconds = 0,
+    finalMatchup = nil,     -- the game whose Final time is in finalEpoch
+    finalEpoch = nil,       -- when that game went Final (os.time)
+    hadUpdate = false,      -- false until the first game data after the script starts
+  }
+
+  -- Seconds since the game went Final, sent as finalAgo so a board that restarts keeps the
+  -- right "Scoreboard after Final" time instead of starting it again from zero.
+  --   Seen going Final while this script runs: from that moment.
+  --   Already Final when the script starts: kickoff + 3 h 10 min when the kickoff is known,
+  --   otherwise taken as long over (the Scoreboard isn't brought back for an old game).
+  local TYPICAL_GAME_SECONDS = 3 * 3600 + 10 * 60
+  local LONG_AGO_SECONDS = 24 * 3600
+  local function finalAgeSeconds(data)
+    local firstUpdate = not game.hadUpdate
+    game.hadUpdate = true
+    local matchup = tostring(data.away or "") .. "@" .. tostring(data.home or "")
+    if data.status ~= "final" then
+      if data.status ~= "none" then game.finalMatchup, game.finalEpoch = nil, nil end
+      return nil
+    end
+    if game.finalMatchup ~= matchup or not game.finalEpoch then
+      game.finalMatchup = matchup
+      if not firstUpdate then
+        game.finalEpoch = os.time()
+      elseif tonumber(data.kickoffEpoch) then
+        game.finalEpoch = math.min(os.time(), tonumber(data.kickoffEpoch) + TYPICAL_GAME_SECONDS)
+      else
+        game.finalEpoch = os.time() - LONG_AGO_SECONDS
+      end
+    end
+    return math.max(0, os.time() - game.finalEpoch)
+  end
+
+  local function sourceIndex() return ui.selected("GameSource") or 1 end   -- 1 ESPN, 2 Game Day, 3 Pins
+
+  local function shortText(text, maxLength) text = trimmed(text) if #text > maxLength then text = text:sub(1, maxLength) end return text end
+
+  local function quarterLabel(period)
+    period = tonumber(period) or 0
+    if period >= 1 and period <= 4 then return "Q" .. period end
+    if period == 5 then return "OT" end
+    if period > 5 then return (period - 4) .. "OT" end
+    return ""
+  end
+
+  -- Pregame bottom line: "Pregame 1:14:59" / "Pregame 9:59", then "Pregame Kickoff" once the
+  -- scheduled time has passed. Same countdown format as the NFL Game Day Controller's PregameCountdown.
+  local function countdownText(secondsLeft)
+    if secondsLeft <= 0 then return "Kickoff" end
+    if secondsLeft >= 3600 then
+      return string.format("%d:%02d:%02d", secondsLeft // 3600, (secondsLeft % 3600) // 60, secondsLeft % 60)
+    end
+    return string.format("%d:%02d", secondsLeft // 60, secondsLeft % 60)
+  end
+  local function pregameLine(countdown) return trimmed("Pregame " .. (countdown or "")) end
+
+  -- ---------------------------------------------------------------------
+  --  Scoring - the same rules as the TomTek Designs NFL Game Day Controller
+  -- ---------------------------------------------------------------------
+  local SCORE_TYPE_LABELS = { touchdown = "Touchdown", pat = "Extra Point", twopoint = "2-Pt Conversion",
+                              fieldgoal = "Field Goal", safety = "Safety" }
+  local TWO_POINT_WINDOW_SECONDS = 180   -- 2 points this soon after the team's touchdown = conversion
+  local lastTouchdownSeconds = {}        -- "matchup|team" -> nowSeconds() of that team's last touchdown
+
+  -- Splits the points added in one update into score types. One update can hold two
+  -- (a touchdown and its extra point). 2 points is a safety or a 2-point conversion:
+  -- the last play text decides when it says which, otherwise a touchdown by the same
+  -- team in the last 3 minutes means a conversion.
+  local function classifyScore(pointsAdded, lastPlayText, scoredRecentTouchdown)
+    local playText = (lastPlayText or ""):lower()
+    local textSaysSafety = playText:find("safety", 1, true) ~= nil
+    local textSaysTwoPoint = playText:find("two-point", 1, true) or playText:find("two point", 1, true)
+      or playText:find("2-pt", 1, true) or playText:find("conversion", 1, true)
+    if pointsAdded == 1 then return { "pat" } end
+    if pointsAdded == 2 then
+      if textSaysSafety then return { "safety" } end
+      if textSaysTwoPoint or scoredRecentTouchdown then return { "twopoint" } end
+      return { "safety" }
+    end
+    if pointsAdded == 3 then return { "fieldgoal" } end
+    if pointsAdded == 6 then return { "touchdown" } end
+    if pointsAdded == 7 then return { "touchdown", "pat" } end
+    if pointsAdded == 8 then return { "touchdown", "twopoint" } end
+    return {}
+  end
+
+  local function describeScoreTypes(scoreTypeNames, pointsAdded)
+    local labels = {}
+    for _, typeName in ipairs(scoreTypeNames) do labels[#labels + 1] = SCORE_TYPE_LABELS[typeName] end
+    if #labels == 0 then return "+" .. pointsAdded end
+    return table.concat(labels, " + ")
+  end
+
+  -- One scoring play: Touchdown look if it holds a touchdown, Score look otherwise.
+  -- An extra point or 2-point try right after a touchdown keeps the Touchdown look running.
+  local function startScoreHold(team, pointsAdded, description, isTouchdown, homeScore, awayScore)
+    local scoringStatus = isTouchdown and "touchdown" or "score"
+    local current = game.scoreHold
+    local isConversion = not isTouchdown and (description == SCORE_TYPE_LABELS.pat or description == SCORE_TYPE_LABELS.twopoint)
+    if current and current.status == "touchdown" and current.team == team and isConversion and nowSeconds() < current.untilSeconds then
+      log(string.format("%s +%d (%s) during the touchdown (%d-%d)", tostring(team), pointsAdded, description, homeScore, awayScore))
+      return
+    end
+    game.scoreHold = { status = scoringStatus, team = team, untilSeconds = nowSeconds() + SETTINGS.scoreHoldSeconds,
+                       statusText = string.format("%s +%d %s", tostring(team), pointsAdded, description) }
+    -- the panels' status line holds 31 characters: drop the points before cutting words
+    if #game.scoreHold.statusText > 31 then game.scoreHold.statusText = string.format("%s %s", tostring(team), description) end
+    log(string.format("%s for %s: +%d (%s) (%d-%d)", STATUS_LABELS[scoringStatus], tostring(team), pointsAdded, description, homeScore, awayScore))
+  end
+
+  -- The Controller's LastScoreEvent text, e.g. "KC +7 (Touchdown + Extra Point)  KC 14 - CIN 0"
+  local function parseScoreEvent(eventText)
+    local team, pointsText, description = trimmed(eventText):match("^(%S+)%s+%+(%d+)%s+%((.-)%)")
+    if not team then return nil end
+    return { team = team, points = tonumber(pointsText), description = description,
+             isTouchdown = description:find(SCORE_TYPE_LABELS.touchdown, 1, true) ~= nil }
+  end
+
+  -- Works on a copy, so the source's data keeps its own status.
+  --   data.scoreEventText (Game Day source): the Controller already decided the score type
+  --   otherwise: the points added are classified here with the same rules
+  local function applyScoring(sourceData)
+    local data = {}
+    for key, value in pairs(sourceData) do data[key] = value end
+    local matchup = (data.home or "") .. "@" .. (data.away or "")
+    local homeScore, awayScore = tonumber(data.homeScore) or 0, tonumber(data.awayScore) or 0
+    local previous = game.lastScores
+    local sameGame = previous and previous.matchup == matchup
+    local inPlay = data.status == "live" or data.status == "redzone"
+    if data.scoreEventText ~= nil then
+      -- Game Day source: a new LastScoreEvent is a new scoring play (scores already there at start don't fire)
+      local eventText = trimmed(data.scoreEventText)
+      if sameGame and inPlay and eventText ~= "" and eventText ~= previous.scoreEventText then
+        local scoreEvent = parseScoreEvent(eventText)
+        if scoreEvent then
+          startScoreHold(scoreEvent.team, scoreEvent.points, scoreEvent.description, scoreEvent.isTouchdown, homeScore, awayScore)
+        end
+      end
+    elseif sameGame and inPlay then
+      for _, side in ipairs({ { code = data.home, added = homeScore - previous.home },
+                              { code = data.away, added = awayScore - previous.away } }) do
+        if side.added > 0 then
+          local touchdownKey = matchup .. "|" .. tostring(side.code)
+          local scoredRecentTouchdown = lastTouchdownSeconds[touchdownKey] ~= nil
+            and nowSeconds() - lastTouchdownSeconds[touchdownKey] <= TWO_POINT_WINDOW_SECONDS
+          local scoreTypeNames = classifyScore(side.added, data.lastPlayText, scoredRecentTouchdown)
+          local isTouchdown = false
+          for _, typeName in ipairs(scoreTypeNames) do
+            if typeName == "touchdown" then isTouchdown = true lastTouchdownSeconds[touchdownKey] = nowSeconds() end
+          end
+          startScoreHold(side.code, side.added, describeScoreTypes(scoreTypeNames, side.added), isTouchdown, homeScore, awayScore)
+        end
+      end
+    end
+    game.lastScores = { home = homeScore, away = awayScore, matchup = matchup,
+                        scoreEventText = data.scoreEventText ~= nil and trimmed(data.scoreEventText) or nil }
+    if game.scoreHold and nowSeconds() >= game.scoreHold.untilSeconds then game.scoreHold = nil end
+    if game.scoreHold and inPlay then
+      data.status = game.scoreHold.status
+      data.eventTeam = game.scoreHold.team
+      data.statusText = game.scoreHold.statusText
+    end
+    data.scoreEventText, data.lastPlayText = nil, nil
+    return data
+  end
+
+  -- Show the data on the Scoreboard page (fields are read-only unless the source is Pins)
+  local function showGameOnPage(data)
+    for _, sideName in ipairs({ "Home", "Away" }) do
+      local key = sideName:lower()
+      ui.setText(sideName .. "Team", data[key] or "")
+      ui.setText(sideName .. "Name", data[key .. "Name"] or "")
+      ui.setText(sideName .. "Record", data[key .. "Record"] or "")
+      ui.setText(sideName .. "Score", tostring(tonumber(data[key .. "Score"]) or 0))
+    end
+    ui.select("Possession", indexOf(POSSESSION_KEYS, data.possession or "none"))
+    ui.select("GameStatus", indexOf(STATUS_KEYS, data.status or "none"))
+    ui.setText("StatusText", data.statusText or "")
+  end
+
+  local function gameFields(data)
+    return {
+      { "home", data.home or "" }, { "homeName", data.homeName or "" }, { "homeRecord", data.homeRecord or "" },
+      { "homeScore", tonumber(data.homeScore) or 0 },
+      { "away", data.away or "" }, { "awayName", data.awayName or "" }, { "awayRecord", data.awayRecord or "" },
+      { "awayScore", tonumber(data.awayScore) or 0 },
+      { "possession", data.possession or "none" }, { "status", data.status or "none" },
+      { "statusText", shortText(data.statusText or "", 31) }, { "eventTeam", data.eventTeam or "" },
+    }
+  end
+
+  -- Send the game to the board when it changed (and every gameResendSeconds)
+  local function sendGame(data, force)
+    local fields = gameFields(data)
+    local body = http.formBody(fields)   -- finalAgo (below) changes every second, so it isn't compared
+    if not force and body == game.lastSentBody and nowSeconds() - game.lastSentSeconds < SETTINGS.gameResendSeconds then return end
+    if not http.baseUrl() then return end
+    game.lastSentBody, game.lastSentSeconds = body, nowSeconds()
+    -- the periodic resend uses the source data too, so the age comes from the remembered Final time
+    local matchup = tostring(data.away or "") .. "@" .. tostring(data.home or "")
+    if data.status == "final" and game.finalEpoch and game.finalMatchup == matchup then
+      fields[#fields + 1] = { "finalAgo", math.max(0, os.time() - game.finalEpoch) }
+    end
+    http.post("/api/game", fields, function(code, reply)
+      if code == 200 and not (reply and reply.ok == false) then
+        pollStatus()   -- show what the board now displays right away, not at the next 1 s poll
+        ui.setText("SendStatus", "Sent " .. os.date("%H:%M:%S") .. ": " .. STATUS_LABELS[data.status or "none"] ..
+                   ((data.home or "") ~= "" and (" - " .. (data.home or "") .. " " .. (tonumber(data.homeScore) or 0) ..
+                   ", " .. (data.away or "") .. " " .. (tonumber(data.awayScore) or 0)) or ""))
+      else
+        ui.setText("SendStatus", "Send failed: " .. (reply and reply.error or (code == 0 and "no answer" or ("HTTP " .. code))))
+        game.lastSentBody = ""   -- try again on the next update
+      end
+    end)
+  end
+
+  -- A source delivered fresh data
+  local function gameUpdate(data, sourceMessage)
+    if sourceMessage then ui.setText("SourceStatus", sourceMessage) end
+    game.current = data
+    if sourceIndex() ~= 3 then data = applyScoring(data) end
+    finalAgeSeconds(data)   -- notes when the game went Final (sent as finalAgo)
+    showGameOnPage(data)
+    sendGame(data, false)
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Source 1: ESPN scoreboard, following one team
+  -- ---------------------------------------------------------------------
+  local espn = { busy = false, nextPollSeconds = 0, lastKickoff = nil }
+
+  -- "2026-12-14T01:20Z" -> seconds since 1970 (UTC)
+  local function isoToEpoch(isoText)
+    local year, month, day, hour, minute = tostring(isoText or ""):match("^(%d+)-(%d+)-(%d+)T(%d+):(%d+)")
+    if not year then return nil end
+    local localEpoch = os.time({ year = tonumber(year), month = tonumber(month), day = tonumber(day),
+                                 hour = tonumber(hour), min = tonumber(minute), sec = 0, isdst = false })
+    local nowEpoch = os.time()
+    local utcOffset = os.time(os.date("*t", nowEpoch)) - os.time(os.date("!*t", nowEpoch))
+    return localEpoch + utcOffset
+  end
+
+  local function competitorRecord(competitor)
+    for _, record in ipairs(competitor.records or {}) do
+      if record.type == "total" or record.name == "overall" then return tostring(record.summary or "") end
+    end
+    local firstRecord = (competitor.records or {})[1]
+    return firstRecord and tostring(firstRecord.summary or "") or ""
+  end
+
+  -- Pull the followed team's game out of ESPN's scoreboard
+  local function readEspnGame(scoreboard, teamCode)
+    for _, event in ipairs(scoreboard.events or {}) do
+      local competition = (event.competitions or {})[1] or {}
+      local sides, teamIds = {}, {}
+      for _, competitor in ipairs(competition.competitors or {}) do
+        local team = competitor.team or {}
+        local side = competitor.homeAway == "home" and "home" or "away"
+        sides[side] = { code = tostring(team.abbreviation or ""), name = tostring(team.displayName or ""),
+                        record = competitorRecord(competitor), score = tonumber(competitor.score) or 0 }
+        teamIds[tostring(team.id or "")] = side
+      end
+      if sides.home and sides.away and (sides.home.code == teamCode or sides.away.code == teamCode) then
+        local statusType = (event.status or {}).type or {}
+        local situation = competition.situation or {}
+        local state = tostring(statusType.state or "pre")
+        local data = {
+          home = sides.home.code, away = sides.away.code, homeName = sides.home.name, awayName = sides.away.name,
+          homeRecord = sides.home.record, awayRecord = sides.away.record,
+          homeScore = sides.home.score, awayScore = sides.away.score,
+          possession = teamIds[tostring(situation.possession or "")] or "none",
+          kickoffEpoch = isoToEpoch(event.date),
+          lastPlayText = tostring((situation.lastPlay or {}).text or ""),
+        }
+        local detail = tostring(statusType.shortDetail or "")
+        if state == "in" then
+          data.status = situation.isRedZone and "redzone" or "live"
+          if statusType.name == "STATUS_HALFTIME" then
+            data.statusText, data.possession = "Halftime", "none"
+          else
+            local clockText = quarterLabel((event.status or {}).period) .. " " .. tostring((event.status or {}).displayClock or "")
+            local downText = tostring(situation.shortDownDistanceText or "")
+            data.statusText = trimmed(clockText .. (downText ~= "" and ("  " .. downText) or ""))
+          end
+        elseif state == "post" then
+          data.status, data.possession = "final", "none"
+          data.statusText = detail ~= "" and detail or "Final"
+        else
+          local pregameMinutes = ui.number("PregameMinutes", 60)
+          local inWindow = data.kickoffEpoch and os.time() >= data.kickoffEpoch - pregameMinutes * 60
+          data.status = inWindow and "pregame" or "none"
+          data.possession = "none"
+          if data.status == "pregame" and data.kickoffEpoch then
+            data.statusText = pregameLine(countdownText(data.kickoffEpoch - os.time()))   -- ticks every second
+          else
+            local kickoffTime = detail:match("%-%s*(.+)$") or detail
+            data.statusText = "Kickoff " .. trimmed(kickoffTime)
+          end
+        end
+        return data
+      end
+    end
+    return nil
+  end
+
+  local function pollEspn()
+    if espn.busy then return end
+    local teamCode = trimmed(ui.text("EspnTeam")):upper()
+    if teamCode == "" then
+      ui.setText("SourceStatus", "ESPN: choose the team to follow")
+      espn.nextPollSeconds = nowSeconds() + 5
+      return
+    end
+    espn.busy = true
+    http.get(SETTINGS.espnUrl, function(code, scoreboard)
+      espn.busy = false
+      local interval = SETTINGS.espnIdleSeconds
+      if code ~= 200 or not scoreboard then
+        ui.setText("SourceStatus", "ESPN: no answer (" .. (code == 0 and "timeout" or ("HTTP " .. code)) .. "), trying again in 30 s")
+        espn.nextPollSeconds = nowSeconds() + 30
+        return
+      end
+      local data = readEspnGame(scoreboard, teamCode)
+      if not data then
+        ui.setText("SourceStatus", "ESPN: " .. teamCode .. " has no game on this week's scoreboard")
+        gameUpdate({ status = "none", possession = "none", statusText = "" })
+      else
+        local fast = data.status ~= "none" and data.status ~= "final"
+        if fast then interval = SETTINGS.espnLiveSeconds end
+        -- idle: wake up when the pregame window opens
+        if data.status == "none" and data.kickoffEpoch then
+          local secondsToWindow = data.kickoffEpoch - ui.number("PregameMinutes", 60) * 60 - os.time()
+          if secondsToWindow > 0 and secondsToWindow < interval then interval = math.max(5, secondsToWindow) end
+        end
+        gameUpdate(data, string.format("ESPN: %s @ %s - %s. Next check in %d s", data.away, data.home,
+                                       STATUS_LABELS[data.status], math.floor(interval)))
+      end
+      espn.nextPollSeconds = nowSeconds() + interval
+    end, 10)
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Source 2: TomTek Designs NFL Game Day Controller in this design
+  --  (its Script Access property must be All or Script)
+  -- ---------------------------------------------------------------------
+  local gameDay = { component = nil, name = "" }
+  local gameDayChanged   -- defined with readGameDay below
+  local GAME_DAY_CONTROLS = { "HomeTeam", "AwayTeam", "HomeName", "AwayName", "HomeRecord", "AwayRecord",
+    "HomeScore", "AwayScore", "HomePossession", "AwayPossession", "GameLive", "RedZone", "GameFinal", "PreGame",
+    "Quarter", "GameClock", "DownDistance", "KickoffTime", "GameStatus", "TestMode",
+    "LastScoreEvent", "LastPlay", "HomeScored", "AwayScored", "PregameCountdown" }
+
+  -- Components in this design with "NFL" in their name or type, for the combo box.
+  -- Only components Q-SYS lets scripts see (Script Access set) are listed.
+  local function nflComponentNames()
+    local ok, components = pcall(Component.GetComponents)
+    if not ok or type(components) ~= "table" then return {} end
+    local names = {}
+    for _, component in ipairs(components) do
+      local componentName = tostring(component.Name or "")
+      local componentType = tostring(component.Type or "")
+      if componentName ~= "" and (componentName:upper():find("NFL", 1, true) or componentType:upper():find("NFL", 1, true)) then
+        names[#names + 1] = componentName
+      end
+    end
+    table.sort(names)
+    return names
+  end
+
+  -- ---------------------------------------------------------------------
+  --  RTA levels from Q-SYS RTA - Band-Pass components
+  --  Read the "rms" levels and "frequency" centres, fold them into the board's
+  --  24 bars (45 Hz - 16 kHz, log spaced, as its own analysis) and send them to
+  --  the Left board over UDP 20 times a second. Left only: Left's levels on both
+  --  panels; Left and Right: stereo (the Left board passes Right's on).
+  -- ---------------------------------------------------------------------
+  local RTA_UDP_PORT = 5606
+  local RTA_BAND_COUNT, RTA_LOWEST_HZ, RTA_HIGHEST_HZ = 24, 45, 16000
+  local RTA_DB_TO_DBFS = -20          -- Q-SYS meters read +20 dB at full scale: 0 dBFS = +20 dB
+  local RTA_NONE = "None"
+  local rta = { components = {}, socket = nil, sent = 0, lastProblem = "", sentInWindow = 0, windowStart = 0 }
+
+  local function rtaComponentNames()
+    local ok, components = pcall(Component.GetComponents)
+    if not ok or type(components) ~= "table" then return {} end
+    local names = {}
+    for _, component in ipairs(components) do
+      local componentName = tostring(component.Name or "")
+      local componentType = tostring(component.Type or ""):lower()
+      if componentName ~= "" and (componentType:find("rta", 1, true) or componentName:lower():find("rta", 1, true)) then
+        names[#names + 1] = componentName
+      end
+    end
+    table.sort(names)
+    return names
+  end
+
+  local function refreshRtaChoices()
+    local names = rtaComponentNames()
+    for _, controlName in ipairs({ "LeftRta", "RightRta" }) do
+      local comboControl = ui.control(controlName)
+      if comboControl then
+        local choices = { RTA_NONE }
+        for _, name in ipairs(names) do choices[#choices + 1] = name end
+        local currentName = trimmed(comboControl.String)
+        if currentName ~= "" and currentName ~= RTA_NONE and not indexOf(choices, currentName) then table.insert(choices, 2, currentName) end
+        local currentChoices = comboControl.Choices or {}
+        local changed = #choices ~= #currentChoices
+        for index, name in ipairs(choices) do if currentChoices[index] ~= name then changed = true end end
+        if changed then comboControl.Choices = choices end
+        if currentName == "" then comboControl.String = RTA_NONE end
+      end
+    end
+  end
+
+  -- All the numbers an array control holds (Values, Strings or its text, whichever it offers)
+  local function numbersFromControl(control)
+    local numbers = {}
+    local ok, values = pcall(function() return control.Values end)
+    if ok and type(values) == "table" and #values > 1 then
+      for _, value in ipairs(values) do numbers[#numbers + 1] = tonumber(value) end
+      return numbers
+    end
+    ok, values = pcall(function() return control.Strings end)
+    if ok and type(values) == "table" and #values > 1 then
+      for _, value in ipairs(values) do local number = tonumber(value) if number then numbers[#numbers + 1] = number end end
+      if #numbers > 1 then return numbers end
+      numbers = {}
+    end
+    local textOk, text = pcall(function() return control.String end)
+    if textOk and type(text) == "string" then
+      for numberText in text:gmatch("[-+]?%d+%.?%d*[eE]?[-+]?%d*") do
+        local number = tonumber(numberText)
+        if number then numbers[#numbers + 1] = number end
+      end
+    end
+    return numbers
+  end
+
+  -- frequencies, levels (dB) of one RTA, or nil and the reason
+  local function readRta(componentName)
+    local component = rta.components[componentName]
+    if not component then
+      local ok, newComponent = pcall(Component.New, componentName)
+      if not ok or not newComponent then return nil, nil, "\"" .. componentName .. "\" not found (Script Access?)" end
+      component, rta.components[componentName] = newComponent, newComponent
+    end
+    local ok, levelControl = pcall(function() return component["rms"] end)
+    local frequencyOk, frequencyControl = pcall(function() return component["frequency"] end)
+    if not ok or not levelControl or not frequencyOk or not frequencyControl then
+      return nil, nil, "\"" .. componentName .. "\" has no rms / frequency controls (is it an RTA - Band-Pass?)"
+    end
+    local levels, frequencies = numbersFromControl(levelControl), numbersFromControl(frequencyControl)
+    if #levels < 2 or #levels ~= #frequencies then
+      return nil, nil, string.format("\"%s\": read %d levels and %d frequencies", componentName, #levels, #frequencies)
+    end
+    return frequencies, levels
+  end
+
+  -- Fold an RTA's bands into the board's 24 bars: the loudest band inside each
+  -- bar; a bar no band falls in (coarse RTA) takes the band nearest its centre
+  local function boardBands(frequencies, levels)
+    local bars = {}
+    local ratio = RTA_HIGHEST_HZ / RTA_LOWEST_HZ
+    for barIndex = 0, RTA_BAND_COUNT - 1 do
+      local lowerHz = RTA_LOWEST_HZ * ratio ^ (barIndex / RTA_BAND_COUNT)
+      local upperHz = RTA_LOWEST_HZ * ratio ^ ((barIndex + 1) / RTA_BAND_COUNT)
+      local loudest = nil
+      for bandIndex, frequency in ipairs(frequencies) do
+        if frequency >= lowerHz and frequency < upperHz and (not loudest or levels[bandIndex] > loudest) then loudest = levels[bandIndex] end
+      end
+      if not loudest then
+        local centreHz, nearestDistance = math.sqrt(lowerHz * upperHz), math.huge
+        for bandIndex, frequency in ipairs(frequencies) do
+          local distance = math.abs(math.log(math.max(frequency, 1) / centreHz))
+          if distance < nearestDistance then nearestDistance, loudest = distance, levels[bandIndex] end
+        end
+      end
+      local levelDbfs = math.max(-120, math.min(20, (loudest or -120) + RTA_DB_TO_DBFS))
+      bars[#bars + 1] = tostring(math.floor(levelDbfs + 0.5))
+    end
+    return table.concat(bars, ",")
+  end
+
+  local function boardHost()
+    local text = ui.text("IPAddress"):gsub("%s", ""):gsub("^https?://", ""):gsub("/.*$", ""):gsub(":%d+$", "")
+    return text ~= "" and text or nil
+  end
+
+  local function sendRtaLevels()
+    local leftName, rightName = trimmed(ui.text("LeftRta")), trimmed(ui.text("RightRta"))
+    if leftName == "" or leftName == RTA_NONE then
+      if rta.lastProblem ~= "off" then ui.setText("RtaStatus", "Off: pick a Left RTA to send its levels") rta.lastProblem = "off" end
+      return
+    end
+    local host = boardHost()
+    if not host then ui.setText("RtaStatus", "No board IP") return end
+    local leftFrequencies, leftLevels, leftProblem = readRta(leftName)
+    if not leftFrequencies then ui.setText("RtaStatus", "Left RTA " .. leftProblem) rta.lastProblem = leftProblem return end
+    local datagram = "BDRTA L " .. boardBands(leftFrequencies, leftLevels)
+    local stereo = rightName ~= "" and rightName ~= RTA_NONE
+    local rightProblem = nil
+    if stereo then
+      local rightFrequencies, rightLevels
+      rightFrequencies, rightLevels, rightProblem = readRta(rightName)
+      if rightFrequencies then datagram = datagram .. " R " .. boardBands(rightFrequencies, rightLevels) end
+    end
+    if not rta.socket then
+      rta.socket = UdpSocket.New()
+      rta.socket:Open()
+    end
+    rta.socket:Send(host, RTA_UDP_PORT, datagram)
+    -- status about once a second
+    rta.sentInWindow = rta.sentInWindow + 1
+    local now = nowSeconds()
+    if now - rta.windowStart >= 1 then
+      local rate = rta.sentInWindow / math.max(1, now - rta.windowStart)
+      rta.sentInWindow, rta.windowStart = 0, now
+      if rightProblem then
+        ui.setText("RtaStatus", "Same levels on both panels: Right RTA " .. rightProblem)
+      else
+        ui.setText("RtaStatus", string.format("%s, %d %s bands -> 24 bars, %d/s to %s:%d", stereo and "Stereo" or "Same levels on both panels",
+                   #leftFrequencies, "RTA", math.floor(rate + 0.5), host, RTA_UDP_PORT))
+      end
+      rta.lastProblem = ""
+    end
+  end
+
+  local function refreshGameDayChoices()
+    local comboControl = ui.control("GameDayName")
+    if not comboControl then return end
+    local names = nflComponentNames()
+    -- keep the current choice in the list even if Q-SYS doesn't report it
+    local currentName = trimmed(comboControl.String)
+    if currentName ~= "" and not indexOf(names, currentName) then table.insert(names, 1, currentName) end
+    local currentChoices = comboControl.Choices or {}
+    local changed = #names ~= #currentChoices
+    for index, name in ipairs(names) do if currentChoices[index] ~= name then changed = true end end
+    if changed then comboControl.Choices = names end
+    -- nothing chosen yet: take the first NFL component
+    if currentName == "" and #names > 0 then
+      comboControl.String = names[1]
+      gameDay.component = nil
+    end
+  end
+
+  local function gameDayComponent()
+    local wantedName = trimmed(ui.text("GameDayName"))
+    if wantedName == "" then return nil, "Game Day: no NFL component found. Set the NFL Game Day Controller's Script Access to All" end
+    if gameDay.component and gameDay.name == wantedName then return gameDay.component end
+    local ok, component = pcall(Component.New, wantedName)
+    if not ok or not component then return nil, "Game Day: no component named \"" .. wantedName .. "\" (check its Script Access)" end
+    gameDay.component, gameDay.name = component, wantedName
+    -- Subscribe to every control we use. Q-SYS only keeps another component's values
+    -- current for a script that has EventHandlers on them; each change queues one read.
+    for _, controlName in ipairs(GAME_DAY_CONTROLS) do
+      pcall(function()
+        local control = component[controlName]
+        if control then control.EventHandler = function() gameDayChanged() end end
+      end)
+    end
+    return component
+  end
+
+  -- The Controller's KickoffTime ("Sun 11/23 12:00 PM", Core local time) as an epoch.
+  -- It has no year: take the year that puts the date nearest to today (Dec / Jan games).
+  local function kickoffTextToEpoch(kickoffText)
+    local month, day, hour, minute, amPm = tostring(kickoffText or ""):match("(%d+)/(%d+)%s+(%d+):(%d+)%s*([AaPp][Mm])")
+    if not month then return nil end
+    hour = tonumber(hour) % 12
+    if amPm:upper() == "PM" then hour = hour + 12 end
+    local nowEpoch = os.time()
+    local thisYear = tonumber(os.date("%Y", nowEpoch))
+    local bestEpoch
+    for yearOffset = -1, 1 do
+      local candidate = os.time({ year = thisYear + yearOffset, month = tonumber(month), day = tonumber(day),
+                                  hour = hour, min = tonumber(minute), sec = 0 })
+      if candidate and (not bestEpoch or math.abs(candidate - nowEpoch) < math.abs(bestEpoch - nowEpoch)) then bestEpoch = candidate end
+    end
+    return bestEpoch
+  end
+
+  local readGameDay
+  local gameDayReadPending = false
+  -- several controls change together on each Game Day update: read once, a moment later
+  gameDayChanged = function()
+    if gameDayReadPending or sourceIndex() ~= 2 then return end
+    gameDayReadPending = true
+    -- 0.05 s still collects the controls the Controller sets together into one read
+    Timer.CallAfter(function() gameDayReadPending = false if sourceIndex() == 2 then readGameDay() end end, 0.05)
+  end
+
+  readGameDay = function()
+    local component, problem = gameDayComponent()
+    if not component then ui.setText("SourceStatus", problem) return end
+    local function textOf(name)
+      local ok, value = pcall(function() return component[name] and component[name].String end)
+      return ok and trimmed(value) or ""
+    end
+    local function hasControl(name)
+      local ok, control = pcall(function() return component[name] end)
+      return ok and control ~= nil
+    end
+    local function ledOn(name)
+      local ok, value = pcall(function() return component[name] and component[name].Boolean end)
+      return ok and value == true
+    end
+    local homeCode, awayCode = textOf("HomeTeam"), textOf("AwayTeam")
+    if homeCode == "" and awayCode == "" then
+      -- no game selected: show the Controller's reason ("No priority team or priority conference game this week")
+      local controllerMessage = textOf("GameStatus")
+      game.ownPregame = false
+      ui.setText("SourceStatus", controllerMessage ~= "" and ("Game Day: " .. controllerMessage)
+        or ("Game Day: \"" .. gameDay.name .. "\" has no game (or Script Access is off)"))
+      gameUpdate({ status = "none", possession = "none", statusText = "" })
+      return
+    end
+    local data = {
+      home = homeCode, away = awayCode, homeName = textOf("HomeName"), awayName = textOf("AwayName"),
+      homeRecord = textOf("HomeRecord"), awayRecord = textOf("AwayRecord"),
+      homeScore = tonumber(textOf("HomeScore")) or 0, awayScore = tonumber(textOf("AwayScore")) or 0,
+      possession = ledOn("HomePossession") and "home" or (ledOn("AwayPossession") and "away" or "none"),
+      kickoffEpoch = kickoffTextToEpoch(textOf("KickoffTime")),
+    }
+    game.ownPregame = false
+    -- the Controller decides the score type itself; older Controllers without LastScoreEvent fall back to our own rules
+    if hasControl("LastScoreEvent") then data.scoreEventText = textOf("LastScoreEvent") else data.lastPlayText = textOf("LastPlay") end
+    if ledOn("GameFinal") then
+      data.status, data.possession, data.statusText = "final", "none", textOf("GameStatus") ~= "" and textOf("GameStatus") or "Final"
+    elseif ledOn("GameLive") and textOf("GameStatus"):lower():find("halftime", 1, true) then
+      -- the Controller stays Live at halftime and says so in GameStatus
+      data.status, data.possession, data.statusText = "live", "none", "Halftime"
+    elseif ledOn("GameLive") then
+      data.status = ledOn("RedZone") and "redzone" or "live"
+      -- the Controller's Quarter is a bare number ("1"): show it as Q1 / OT like the ESPN source
+      local quarterText = textOf("Quarter")
+      if tonumber(quarterText) then quarterText = quarterLabel(quarterText) end
+      local clockText = trimmed(quarterText .. " " .. textOf("GameClock"))
+      local downText = textOf("DownDistance")
+      data.statusText = clockText ~= "" and trimmed(clockText .. (downText ~= "" and ("  " .. downText) or "")) or textOf("GameStatus")
+    elseif ledOn("PreGame") then
+      data.status, data.possession = "pregame", "none"
+      -- the Controller's PregameCountdown ticks every second; older Controllers without it show the kickoff time
+      local countdown = textOf("PregameCountdown")
+      if countdown ~= "" then data.statusText = pregameLine(countdown)
+      else data.statusText = textOf("KickoffTime") ~= "" and ("Kickoff " .. textOf("KickoffTime")) or "Pregame" end
+    elseif data.kickoffEpoch and os.time() >= data.kickoffEpoch - ui.number("PregameMinutes", 60) * 60
+           and os.time() < data.kickoffEpoch + 4 * 3600 then
+      -- our own Pregame time starts before the Controller's (15 min, Prime Video 1 h 15 min):
+      -- count down to kickoff ourselves, read every second so it ticks
+      data.status, data.possession = "pregame", "none"
+      data.statusText = pregameLine(countdownText(data.kickoffEpoch - os.time()))
+      game.ownPregame = true
+    else
+      data.status, data.possession = "none", "none"
+      data.statusText = textOf("GameStatus")
+    end
+    local nflCount = #nflComponentNames()
+    gameUpdate(data, string.format("Game Day: %s @ %s - %s%s%s", awayCode, homeCode, STATUS_LABELS[data.status],
+      ledOn("TestMode") and " [TEST]" or "",
+      nflCount > 1 and string.format("  (%d NFL components - check the choice)", nflCount) or ""))
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Source 3: Pins / the Scoreboard page's fields
+  -- ---------------------------------------------------------------------
+  local function readPins()
+    local data = {
+      home = trimmed(ui.text("HomeTeam")):upper(), away = trimmed(ui.text("AwayTeam")):upper(),
+      homeName = ui.text("HomeName"), awayName = ui.text("AwayName"),
+      homeRecord = ui.text("HomeRecord"), awayRecord = ui.text("AwayRecord"),
+      homeScore = ui.number("HomeScore", 0), awayScore = ui.number("AwayScore", 0),
+      possession = POSSESSION_KEYS[ui.selected("Possession") or 1],
+      status = STATUS_KEYS[ui.selected("GameStatus") or 1],
+      statusText = ui.text("StatusText"),
+    }
+    if data.status == "touchdown" or data.status == "score" then
+      data.eventTeam = data.possession == "home" and data.home or (data.possession == "away" and data.away or "")
+    end
+    ui.setText("SourceStatus", "Pins: the fields below are sent as they change")
+    return data
+  end
+
+  local pinsSendPending = false
+  local function pinsChanged()
+    if sourceIndex() ~= 3 or pinsSendPending then return end
+    pinsSendPending = true
+    Timer.CallAfter(function()
+      pinsSendPending = false
+      if sourceIndex() == 3 then gameUpdate(readPins()) end
+    end, 0.2)
+  end
+
+  local function applySourceUi()
+    local source = sourceIndex()
+    ui.select("GameSource", source)
+    local pinsEditable = source == 3
+    for _, sideName in ipairs({ "Home", "Away" }) do
+      for _, fieldName in ipairs({ "Team", "Name", "Record", "Score" }) do ui.setDisabled(sideName .. fieldName, not pinsEditable) end
+    end
+    ui.setDisabled("Possession", not pinsEditable)
+    ui.setDisabled("GameStatus", not pinsEditable)
+    ui.setDisabled("StatusText", not pinsEditable)
+    ui.setDisabled("EspnTeam", source ~= 1)
+    ui.setDisabled("GameDayName", source ~= 2)
+    game.lastScores, game.scoreHold, game.lastSentBody = nil, nil, ""
+    espn.nextPollSeconds = 0
+    if source == 3 then pinsChanged() end
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Controls
+  -- ---------------------------------------------------------------------
+  local confirm = { rebootUntil = 0 }
+  local brightness = { pending = false }
+
+  local function sendBrightness()
+    if brightness.pending then return end
+    brightness.pending = true
+    Timer.CallAfter(function()
+      brightness.pending = false
+      local brightnessControl = ui.control("Brightness")
+      if not brightnessControl then return end
+      local boardValue = math.floor(brightnessControl.Value * 255 / 100 + 0.5)
+      http.post("/api/settings", { { "brightness", boardValue } })
+    end, SETTINGS.brightnessDelay)
+  end
+
+  local setLookByHand
+  -- A look by hand (0 Images, 1 Eyes, 2 RTA Spectrum, 3 Scoreboard), or "auto" = back to the priority list.
+  -- The board keeps a look by hand until its priority list changes its mind.
+  setLookByHand = function(mode)
+    http.post("/api/mode", { { "mode", mode } }, function(code)
+      if code ~= 200 then ui.setText("LookStatus", "Look change failed")
+      elseif mode == "auto" then ui.setText("LookStatus", "Back to the priority list")
+      else ui.setText("LookStatus", MODE_NAMES[mode] .. " by hand, until the priority list changes") end
+      pollStatus()
+    end)
+  end
+
+  local function wireControls()
+    local ipControl = ui.control("IPAddress")
+    if ipControl then
+      ipControl.EventHandler = function()
+        board.failures, board.status = 0, nil
+        ui.setText("ConnectionStatus", "connecting")
+        pollStatus()
+      end
+    end
+
+    for buttonIndex, lookButton in ipairs(ui.group("Look")) do
+      lookButton.EventHandler = function()
+        holdControl("Look")
+        ui.select("Look", buttonIndex)
+        setLookByHand(LOOK_MODES[buttonIndex])
+      end
+    end
+
+    local lookAutoControl = ui.control("LookAuto")
+    if lookAutoControl then lookAutoControl.EventHandler = function() setLookByHand("auto") end end
+
+    -- Content priority list: each slot is saved on the board
+    for slotNumber = 1, 3 do
+      local priorityControl = ui.control("Priority" .. slotNumber)
+      if priorityControl then
+        priorityControl.EventHandler = function(control)
+          local choiceIndex = indexOf(PRIORITY_CHOICES, control.String)
+          if not choiceIndex then return end
+          holdControl("Priority" .. slotNumber)
+          http.post("/api/settings", { { "priority" .. slotNumber, PRIORITY_VALUES[choiceIndex] } }, function(code)
+            ui.setText("LookStatus", code == 200 and ("Priority " .. slotNumber .. ": " .. PRIORITY_CHOICES[choiceIndex]) or "Priority change failed")
+            pollStatus()
+          end)
+        end
+      end
+    end
+
+    -- How long the board keeps the Scoreboard after Final
+    local finalMinutesControl = ui.control("FinalMinutes")
+    if finalMinutesControl then
+      finalMinutesControl.EventHandler = function(control)
+        local minutes = tonumber(control.String)
+        if not minutes or minutes < 0 or minutes > 600 then ui.setText("SendStatus", "Stays after Final: 0 to 600 minutes") return end
+        holdControl("FinalMinutes")
+        http.post("/api/settings", { { "finalHoldMinutes", math.floor(minutes) } }, function(code)
+          ui.setText("SendStatus", code == 200 and ("Scoreboard stays " .. math.floor(minutes) .. " min after Final") or "Saving the time after Final failed")
+          pollStatus()
+        end)
+      end
+    end
+
+    local eyeStyleControl = ui.control("EyeStyle")
+    if eyeStyleControl then
+      eyeStyleControl.EventHandler = function(control)
+        local styleIndex = indexOf(EYE_STYLES, control.String)
+        if not styleIndex then return end
+        holdControl("EyeStyle")
+        http.post("/api/settings", { { "eyeStyle", styleIndex - 1 } }, function(code)
+          ui.setText("LookStatus", code == 200 and (EYE_STYLES[styleIndex] .. " eyes") or "Eye style change failed")
+          pollStatus()
+        end)
+      end
+    end
+
+    -- Follow people settings
+    local function sendSetting(controlName, settingKey, settingValue, doneText)
+      holdControl(controlName)
+      http.post("/api/settings", { { settingKey, settingValue } }, function(code)
+        ui.setText("RadarStatus", code == 200 and doneText or ("Saving " .. settingKey .. " failed"))
+        pollStatus()
+      end)
+    end
+    local followControl = ui.control("FollowPeople")
+    if followControl then
+      followControl.EventHandler = function(control)
+        sendSetting("FollowPeople", "followPeople", control.Boolean and 1 or 0, control.Boolean and "Follow people on" or "Follow people off")
+      end
+    end
+    local mirrorControl = ui.control("RadarMirror")
+    if mirrorControl then
+      mirrorControl.EventHandler = function(control)
+        sendSetting("RadarMirror", "radarMirror", control.Boolean and 1 or 0, control.Boolean and "Left and right swapped" or "Left and right as the radar reports")
+      end
+    end
+    local spacingControl = ui.control("PanelSpacing")
+    if spacingControl then
+      spacingControl.EventHandler = function(control)
+        local spacingMm = tonumber(control.String)
+        if not spacingMm or spacingMm < 100 or spacingMm > 5000 then ui.setText("RadarStatus", "Panel spacing: 100 to 5000 mm") return end
+        sendSetting("PanelSpacing", "panelSpacingMm", math.floor(spacingMm), "Panel spacing " .. math.floor(spacingMm) .. " mm")
+      end
+    end
+
+    local brightnessControl = ui.control("Brightness")
+    if brightnessControl then
+      brightnessControl.EventHandler = function()
+        holdControl("Brightness")
+        sendBrightness()
+      end
+    end
+
+    local function onTrigger(name, handler)
+      local target = ui.control(name)
+      if target then target.EventHandler = function() handler() end end
+    end
+    onTrigger("NextImage", function()
+      http.post("/api/next", {}, function(code) ui.setText("LookStatus", code == 200 and "Next image" or "Next image failed") pollStatus() end)
+    end)
+    onTrigger("TestPattern", function()
+      http.post("/api/test", {}, function(code) ui.setText("LookStatus", code == 200 and "Test pattern for 10 seconds" or "Test pattern failed") end)
+    end)
+    onTrigger("RefreshTeams", function()
+      ui.setText("ToolsStatus", "Getting the team list from ESPN...")
+      http.post("/api/teams/refresh", {}, function(code, reply)
+        if code == 200 and reply and reply.ok then
+          ui.setText("ToolsStatus", tostring(reply.message or "Teams updated") .. ". Logos: use the button on the board's web page.")
+        else
+          ui.setText("ToolsStatus", "ESPN refresh failed: " .. tostring(reply and reply.error or (code == 0 and "no answer" or ("HTTP " .. code))))
+        end
+        pollStatus()
+      end, 30)
+    end)
+    onTrigger("Reboot", function()
+      if nowSeconds() > confirm.rebootUntil then
+        confirm.rebootUntil = nowSeconds() + SETTINGS.confirmSeconds
+        ui.setText("ToolsStatus", "Press Reboot again within " .. SETTINGS.confirmSeconds .. " s to restart the Left board")
+        return
+      end
+      confirm.rebootUntil = 0
+      http.post("/api/reboot", {}, function(code) ui.setText("ToolsStatus", code == 200 and "Left board rebooting" or "Reboot failed") end)
+    end)
+
+    for buttonIndex, sourceButton in ipairs(ui.group("GameSource")) do
+      sourceButton.EventHandler = function()
+        ui.select("GameSource", buttonIndex)
+        applySourceUi()
+      end
+    end
+    local teamControl = ui.control("EspnTeam")
+    if teamControl then
+      teamControl.EventHandler = function()
+        game.lastScores, game.scoreHold = nil, nil
+        espn.nextPollSeconds = 0
+      end
+    end
+    local gameDayControl = ui.control("GameDayName")
+    if gameDayControl then gameDayControl.EventHandler = function() gameDay.component = nil end end
+
+    for _, sideName in ipairs({ "Home", "Away" }) do
+      for _, fieldName in ipairs({ "Team", "Name", "Record", "Score" }) do
+        local target = ui.control(sideName .. fieldName)
+        if target then target.EventHandler = pinsChanged end
+      end
+    end
+    for _, groupName in ipairs({ "Possession", "GameStatus" }) do
+      for buttonIndex, groupButton in ipairs(ui.group(groupName)) do
+        groupButton.EventHandler = function()
+          ui.select(groupName, buttonIndex)
+          pinsChanged()
+        end
+      end
+    end
+    local statusTextControl = ui.control("StatusText")
+    if statusTextControl then statusTextControl.EventHandler = pinsChanged end
+
+    local scoreboardControl = ui.control("ScoreboardOn")
+    if scoreboardControl then
+      scoreboardControl.EventHandler = function(control)
+        holdControl("ScoreboardOn")
+        setLookByHand(control.Boolean and 3 or "auto")
+      end
+    end
+  end
+
+  -- ---------------------------------------------------------------------
+  --  Start
+  -- ---------------------------------------------------------------------
+  local function start()
+    ui.setText("ScriptVersion", "Plugin " .. SCRIPT_VERSION)
+    local teamControl = ui.control("EspnTeam")
+    if teamControl then teamControl.Choices = NFL_TEAMS end
+    local eyeStyleControl = ui.control("EyeStyle")
+    if eyeStyleControl then eyeStyleControl.Choices = EYE_STYLES end
+    for slotNumber = 1, 3 do
+      local priorityControl = ui.control("Priority" .. slotNumber)
+      if priorityControl then priorityControl.Choices = PRIORITY_CHOICES end
+    end
+    refreshGameDayChoices()
+    if ui.text("PregameMinutes") == "" then ui.setText("PregameMinutes", "60") end
+    if ui.text("FinalMinutes") == "" then ui.setText("FinalMinutes", "30") end
+    if not ui.selected("GameSource") then ui.select("GameSource", 1) end
+    wireControls()
+    applySourceUi()
+    showOffline(http.baseUrl() and "connecting" or "no IP")
+
+    -- Kept in a global: a timer only held by a local is garbage-collected after startup,
+    -- which silently stopped status polls, Game Day reads and resends (1.2.7 fix)
+    BDEyesTimers = BDEyesTimers or {}
+    local mainTimer = Timer.New()
+    table.insert(BDEyesTimers, mainTimer)
+    local tickCount = 0
+    mainTimer.EventHandler = function()
+      tickCount = tickCount + 1
+      if tickCount % 10 == 0 then refreshGameDayChoices() refreshRtaChoices() end   -- picks up components added to the design
+      if tickCount % SETTINGS.statusPollSeconds == 0 then pollStatus() end
+      local source = sourceIndex()
+      if source == 1 then
+        if nowSeconds() >= espn.nextPollSeconds then pollEspn()
+        elseif game.current and game.current.status == "pregame" and game.current.kickoffEpoch then
+          -- count down to kickoff between ESPN polls
+          game.current.statusText = pregameLine(countdownText(game.current.kickoffEpoch - os.time()))
+          gameUpdate(game.current)
+        end
+      elseif source == 2 then
+        -- every second while we count down to kickoff ourselves, so the countdown ticks
+        if tickCount % SETTINGS.gameDayReadSeconds == 0 or game.ownPregame then readGameDay() end
+      else
+        if game.current then sendGame(game.current, false) end   -- periodic resend
+      end
+      -- A Touchdown / Score hold runs out between source updates
+      if source ~= 3 and game.scoreHold and nowSeconds() >= game.scoreHold.untilSeconds and game.current then
+        game.scoreHold = nil
+        gameUpdate(game.current)
+      end
+    end
+    mainTimer:Start(1)
+
+    -- RTA levels: 20 times a second (kept in the global table too, so Q-SYS keeps the timer)
+    local rtaTimer = Timer.New()
+    table.insert(BDEyesTimers, rtaTimer)
+    rtaTimer.EventHandler = function() local ok, problem = pcall(sendRtaLevels) if not ok then ui.setText("RtaStatus", "RTA error: " .. tostring(problem)) end end
+    refreshRtaChoices()
+    rtaTimer:Start(0.05)
+    -- radar area picture: 4 times a second (kept in the global table too)
+    local radarTimer = Timer.New()
+    table.insert(BDEyesTimers, radarTimer)
+    radarTimer.EventHandler = function() pollRadar() end
+    radarTimer:Start(0.25)
+    pollStatus()
+    log("plugin " .. SCRIPT_VERSION .. " started")
+  end
+
+  start()
+end

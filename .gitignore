@@ -1,0 +1,7 @@
+# Arduino IDE build output
+build/
+*.bin
+*.elf
+*.map
+# macOS
+.DS_Store
