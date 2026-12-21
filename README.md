@@ -4,8 +4,44 @@
 
 Two **Waveshare RGB-Matrix** HUB75 panels, each driven by its own ESP32-S3 board. They work as a **Left** and **Right** pair. Two controller boards are supported. Pick one with `CONTROLLER_BOARD` in `Config.h`:
 
-- **Waveshare ESP32-S3-ETH** (the default): the panel is jumper-wired to the 40-pin header. 16 MB flash, 8 MB PSRAM.
-- **Waveshare ESP32-S3-RGB-Matrix**: the panel plugs into the board's HUB75 connector.
+- **Waveshare ESP32-S3-RGB-Matrix** (the default): the panel plugs into the board's HUB75 connector. WiFi.
+- **Waveshare ESP32-S3-ETH**: the panel is jumper-wired to the 40-pin header. 16 MB flash, 8 MB PSRAM, Ethernet.
+
+## What it looks like
+
+Each picture shows the Left panel and the Right panel side by side on 96 × 48 panels, drawn with the same code as the web page's live preview (which matches the panel firmware).
+
+![The looks: Eyes, RTA Spectrum, Scoreboard, Flag and Images](docs/images/looks.png)
+
+### Eye styles
+
+Both eyes look, blink and wink together; the Left board drives the motion and the Right board follows it.
+
+![Eye styles: Classic, Bette Davis, Cleopatra, Sexy, Cartoon and a Cartoon wink](docs/images/eye-styles.png)
+
+### Follow people
+
+With an HLK-LD2450 radar on the Left board, the eyes look at the person it sees. Each eye turns from its own panel, so for someone close they turn in toward each other.
+
+![Follow people: someone close in front, and someone off to the right](docs/images/follow-people.png)
+
+### Scoreboard
+
+Home team on the Left panel, Away on the Right, fed from Q-SYS (ESPN, the NFL Game Day Controller plugin, or pins). The team logos uploaded to the board show where these pictures have plain team-colour badges.
+
+![Scoreboard: Pregame, Game live, Red Zone, Halftime and Final](docs/images/scoreboard.png)
+
+### Radar area
+
+The room from above as the radar sees it: the 120°, 6 m fan with a ring every metre and a line every 30°, each person a numbered dot with a short trail, and the followed person ringed.
+
+On the board's web page (Content card, under Eyes), with each person's distance, side and speed:
+
+![Radar area on the web page](docs/images/radar-web.png)
+
+On the Q-SYS plugin's People page (the picture the plugin draws):
+
+![Radar area in the Q-SYS plugin](docs/images/radar-qsys.png)
 
 ## Wiring: ESP32-S3-ETH → panel HUB75 input
 
