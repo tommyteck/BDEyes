@@ -34,7 +34,10 @@ void Settings::load(FrameSettings& settings) {
   prefs.begin(PREFS_NAMESPACE, true);
   settings.panelModel     = prefs.getUChar("panelModel", DEFAULT_PANEL_MODEL);
   settings.panelScan      = prefs.getUChar("panelScan", 0);
-  settings.panelDriver    = prefs.getUChar("panelDriver", 0);
+  settings.panelDriver    = prefs.getUChar("panelDriver", DEFAULT_PANEL_DRIVER);
+  // Saved before 2.3.1 the driver defaulted to Shift register, which leaves FM6126A panels dark:
+  // a board whose default is FM6126A moves a saved Shift register to it once (until saved again)
+  if (DEFAULT_PANEL_DRIVER != 0 && !prefs.isKey("drvFmt") && settings.panelDriver == 0) settings.panelDriver = DEFAULT_PANEL_DRIVER;
   settings.clockPhaseInvert = prefs.getBool("clkInvert", false);
   settings.side           = prefs.getUChar("side", SIDE_LEFT);
   settings.mode           = prefs.getUChar("mode", MODE_EYES);
@@ -118,6 +121,7 @@ void Settings::save(const FrameSettings& settings) {
   prefs.putUChar("panelModel", settings.panelModel);
   prefs.putUChar("panelScan", settings.panelScan);
   prefs.putUChar("panelDriver", settings.panelDriver);
+  prefs.putUChar("drvFmt", 1);   // the driver above was chosen with 2.3.1 or later
   prefs.putBool("clkInvert", settings.clockPhaseInvert);
   prefs.putUChar("side", settings.side);
   prefs.putUChar("prio1", settings.priorityLook[0]);

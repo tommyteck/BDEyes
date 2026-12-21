@@ -5,7 +5,7 @@
 // =====================================================================
 #pragma once
 
-#define FIRMWARE_VERSION  "2.3.0"
+#define FIRMWARE_VERSION  "2.3.1"
 
 // ---------------------------------------------------------------------
 //  Panel: model, scan rate, driver chip and clock phase are picked on the
@@ -57,6 +57,7 @@
   #define PIN_CLK   1
   // Onboard W5500 Ethernet (SPI)
   #define CONTROLLER_HAS_ETHERNET  1
+  #define DEFAULT_PANEL_DRIVER  0   // Shift register (standard)
   // HLK-LD2450 radar (Follow people): its TX to this pin. Its RX isn't needed.
   #define RADAR_RX_PIN  46
   #define RADAR_TX_PIN  -1
@@ -85,6 +86,9 @@
   #define PIN_OE    2
   #define PIN_CLK   41
   #define CONTROLLER_HAS_ETHERNET  0
+  // Waveshare's examples for this board all set the FM6126A driver: its RGB-Matrix panels
+  // stay dark without the FM6126A start-up sequence (harmless on plain shift-register panels)
+  #define DEFAULT_PANEL_DRIVER  1   // FM6126A
   // HLK-LD2450 radar (Follow people): the radar's TX to IO46 and GND to GND on the
   // 4-pin GPIO header (U8: IO45, IO46, 3V3, GND). The header has no 5 V: power the
   // radar from the 5 V supply that feeds the board and panels (ground shared).

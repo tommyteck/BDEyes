@@ -99,7 +99,7 @@ Pick the model on each board's web page under **Panel**. Saving restarts the boa
 | RGB-Matrix-P4-80x40 | 80 × 40 | 1/20 |
 
 - **Scan rate:** Auto uses the model's own rate. 1/16, 1/20, 1/24 or 1/32 can be forced. A scan of height ÷ 2 is the standard layout. A scan of height ÷ 4 (a 64 × 64 panel at 1/16) is a *four-scan* panel, and BD Eyes remaps it in software. If that image comes out in stripes, change `FOUR_SCAN_PIXEL_BASE` in `Config.h` (16 → 8 or 32). Other combinations are refused.
-- **Driver chip:** Shift register is the standard choice. Try FM6126A if the panel stays black.
+- **Driver chip:** Waveshare's RGB-Matrix panels use **FM6126A** (the default on the ESP32-S3-RGB-Matrix board, as in all of Waveshare's examples for it); without it they stay completely black. Shift register is the default on the ESP32-S3-ETH board, for plain panels. A board updated to 2.3.1 that had Shift register saved moves to FM6126A once.
 - **Clock phase:** invert it if the picture is shifted by a pixel or has colour fringes.
 - Eyes, spectrum, game layout and text all scale to the panel. Team logos are square: 32 px on 96×48 and 64×64, 24 px on 80×40, 16 px on 64×32.
 - Images and logos are saved at the size of the panel they were made for. After a model change, ones made for another size stay stored but aren't shown. The image list greys them out.
