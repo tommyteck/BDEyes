@@ -520,7 +520,7 @@ void setup() {
 
   memset(&receivedGame, 0, sizeof(receivedGame));
 
-  if (!Panel::begin(frameSettings.panelModel, frameSettings.panelScan, frameSettings.panelDriver,
+  if (!Panel::begin(frameSettings.panelModel, frameSettings.panelScan, frameSettings.panelDriver, frameSettings.panelDecoder,
                     frameSettings.clockPhaseInvert, frameSettings.brightness)) {
     Serial.println("Panel start failed - check the panel settings in Config.h");
   }

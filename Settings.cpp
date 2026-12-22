@@ -35,9 +35,9 @@ void Settings::load(FrameSettings& settings) {
   settings.panelModel     = prefs.getUChar("panelModel", DEFAULT_PANEL_MODEL);
   settings.panelScan      = prefs.getUChar("panelScan", 0);
   settings.panelDriver    = prefs.getUChar("panelDriver", DEFAULT_PANEL_DRIVER);
-  // Saved before 2.3.1 the driver defaulted to Shift register, which leaves FM6126A panels dark:
-  // a board whose default is FM6126A moves a saved Shift register to it once (until saved again)
-  if (DEFAULT_PANEL_DRIVER != 0 && !prefs.isKey("drvFmt") && settings.panelDriver == 0) settings.panelDriver = DEFAULT_PANEL_DRIVER;
+  // Row decoder: the model's default until one is saved (added in 2.3.2)
+  settings.panelDecoder   = prefs.getUChar("panelDecoder",
+                              PANEL_MODELS[settings.panelModel < PANEL_MODEL_COUNT ? settings.panelModel : 0].rowDecoder);
   settings.clockPhaseInvert = prefs.getBool("clkInvert", false);
   settings.side           = prefs.getUChar("side", SIDE_LEFT);
   settings.mode           = prefs.getUChar("mode", MODE_EYES);
@@ -78,6 +78,7 @@ void Settings::load(FrameSettings& settings) {
   settings.audioTimeoutMs   = prefs.getUShort("audioTimeout", 3000);
   settings.audioLossBuiltIn = prefs.getBool("audioLossBI", true);
   settings.brightness     = prefs.getUChar("bright", DEFAULT_BRIGHTNESS);
+  settings.supplyMa       = constrain(prefs.getUShort("supplyMa", DEFAULT_SUPPLY_MA), 500, 20000);
   settings.slideSeconds   = prefs.getUShort("slideSec", DEFAULT_SLIDE_SECONDS);
   settings.slideshowOn    = prefs.getBool("slideOn", DEFAULT_SLIDESHOW_ON);
   settings.eyeColor       = prefs.getUShort("eyeColor", DEFAULT_EYE_COLOR);
@@ -105,6 +106,7 @@ void Settings::load(FrameSettings& settings) {
 
   if (settings.panelModel >= PANEL_MODEL_COUNT) settings.panelModel = DEFAULT_PANEL_MODEL;
   if (settings.panelDriver >= PANEL_DRIVER_COUNT) settings.panelDriver = 0;
+  if (settings.panelDecoder >= PANEL_DECODER_COUNT) settings.panelDecoder = 0;
   if (settings.side > SIDE_RIGHT) settings.side = SIDE_LEFT;
   if (settings.audioTimeoutMs < 500) settings.audioTimeoutMs = 500;
   tidyPriorities(settings);
@@ -121,7 +123,7 @@ void Settings::save(const FrameSettings& settings) {
   prefs.putUChar("panelModel", settings.panelModel);
   prefs.putUChar("panelScan", settings.panelScan);
   prefs.putUChar("panelDriver", settings.panelDriver);
-  prefs.putUChar("drvFmt", 1);   // the driver above was chosen with 2.3.1 or later
+  prefs.putUChar("panelDecoder", settings.panelDecoder);
   prefs.putBool("clkInvert", settings.clockPhaseInvert);
   prefs.putUChar("side", settings.side);
   prefs.putUChar("prio1", settings.priorityLook[0]);
@@ -141,6 +143,7 @@ void Settings::save(const FrameSettings& settings) {
   prefs.putBool("followPpl", settings.followPeople);
   prefs.putBool("radarMirror", settings.radarMirror);
   prefs.putUShort("panelGapMm", settings.panelSpacingMm);
+  prefs.putUShort("supplyMa", settings.supplyMa);
   prefs.putString("aesGroup", settings.aesGroup);
   prefs.putUShort("aesPort", settings.aesPort);
   prefs.putUChar("aesChans", settings.aesChannels);

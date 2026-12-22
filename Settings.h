@@ -14,6 +14,7 @@ struct FrameSettings {
   uint8_t  panelModel;      // index into PANEL_MODELS
   uint8_t  panelScan;       // 0 = model default, else 1/N (16, 20, 24, 32)
   uint8_t  panelDriver;     // index into PANEL_DRIVER_NAMES
+  uint8_t  panelDecoder;    // index into PANEL_DECODER_NAMES (row decoder)
   bool     clockPhaseInvert;
   // Role / mode
   uint8_t  side;            // PanelSide
@@ -34,6 +35,7 @@ struct FrameSettings {
   uint8_t  builtInMode;
   bool     audioLossBuiltIn;
   uint8_t  brightness;
+  uint16_t supplyMa;        // this board's panel supply, mA at 5 V (power meter full scale)
   // Images
   uint16_t slideSeconds;
   bool     slideshowOn;

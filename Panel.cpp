@@ -17,6 +17,60 @@ static uint16_t panelHeight = 48;
 static uint8_t  activeScan = 24;
 static bool     fourScanLayout = false;
 
+// ---- Power estimate --------------------------------------------------
+static uint8_t  currentBrightness = 0;
+static float    lightFraction = 0;               // share of full white in the frame, after CIE correction
+static float    lightLevel5[32];                 // CIE 1931 luminance for 5-bit red / blue
+static float    lightLevel6[64];                 // and 6-bit green
+static bool     lightLevelsReady = false;
+static uint32_t lastPowerSampleMs = 0;
+static float    estimateWatts = POWER_IDLE_WATTS;
+static float    peakEstimateWatts = POWER_IDLE_WATTS;
+static uint32_t peakSetMs = 0;
+static const uint32_t POWER_SAMPLE_MS = 200;
+static const uint32_t POWER_PEAK_HOLD_MS = 2000;
+
+static float cieLuminance(float lightness) {   // lightness 0-100 -> luminance 0-1
+  return lightness <= 8.0f ? lightness / 902.3f : powf((lightness + 16.0f) / 116.0f, 3.0f);
+}
+
+static void buildLightLevels() {
+  for (uint8_t levelIndex = 0; levelIndex < 32; levelIndex++) lightLevel5[levelIndex] = cieLuminance(levelIndex * 100.0f / 31.0f);
+  for (uint8_t levelIndex = 0; levelIndex < 64; levelIndex++) lightLevel6[levelIndex] = cieLuminance(levelIndex * 100.0f / 63.0f);
+  lightLevelsReady = true;
+}
+
+static void updatePowerEstimate(const uint16_t* framePixels) {
+  uint32_t nowMs = millis();
+  if (nowMs - lastPowerSampleMs < POWER_SAMPLE_MS && lastPowerSampleMs != 0) return;
+  lastPowerSampleMs = nowMs;
+  if (!lightLevelsReady) buildLightLevels();
+  size_t pixelCount = (size_t)panelWidth * panelHeight;
+  float lightSum = 0;
+  for (size_t pixelIndex = 0; pixelIndex < pixelCount; pixelIndex++) {
+    uint16_t pixelColor = framePixels[pixelIndex];
+    if (!pixelColor) continue;
+    lightSum += lightLevel5[pixelColor >> 11] + lightLevel6[(pixelColor >> 5) & 0x3F] + lightLevel5[pixelColor & 0x1F];
+  }
+  lightFraction = pixelCount ? lightSum / (pixelCount * 3.0f) : 0;
+  // Each colour's LEDs get the same constant current from the panel's drivers, so
+  // the draw follows the light sent: the model's rating covers full white at full brightness
+  float ledWatts = PANEL_MODELS[activeModel].ratedWatts - POWER_IDLE_WATTS;
+  if (ledWatts < 0) ledWatts = 0;
+  estimateWatts = POWER_IDLE_WATTS + ledWatts * lightFraction * (currentBrightness / 255.0f);
+  if (estimateWatts >= peakEstimateWatts || nowMs - peakSetMs > POWER_PEAK_HOLD_MS) {
+    peakEstimateWatts = estimateWatts;
+    peakSetMs = nowMs;
+  }
+}
+
+float Panel::estimatedWatts() { return estimateWatts; }
+float Panel::peakWatts() { return (millis() - peakSetMs > POWER_PEAK_HOLD_MS) ? estimateWatts : peakEstimateWatts; }
+float Panel::ratedWatts() {
+  float rated = PANEL_MODELS[activeModel].ratedWatts;
+  return rated > POWER_IDLE_WATTS ? rated : POWER_IDLE_WATTS;
+}
+
 static HUB75_I2S_CFG::shift_driver driverFromChoice(uint8_t driverChoice) {
   switch (driverChoice) {
     case 1:  return HUB75_I2S_CFG::FM6126A;
@@ -35,7 +89,15 @@ bool Panel::scanSupported(uint8_t modelIndex, uint8_t scanDivider) {
   return scanDivider == modelHeight / 2 || scanDivider == modelHeight / 4;
 }
 
-bool Panel::begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice,
+static HUB75_I2S_CFG::line_driver decoderFromChoice(uint8_t decoderChoice) {
+  switch (decoderChoice) {
+    case 1:  return HUB75_I2S_CFG::SM5368;    // shift-register row decoder (TYPE595)
+    case 2:  return HUB75_I2S_CFG::SM5266P;
+    default: return HUB75_I2S_CFG::TYPE138;
+  }
+}
+
+bool Panel::begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice, uint8_t decoderChoice,
                   bool invertClockPhase, uint8_t brightness) {
   if (modelIndex >= PANEL_MODEL_COUNT) modelIndex = 0;
   activeModel = modelIndex;
@@ -59,7 +121,9 @@ bool Panel::begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice,
   // Waveshare's examples use clkphase = false; the web page can invert it
   matrixConfig.clkphase    = invertClockPhase;
   matrixConfig.driver      = driverFromChoice(driverChoice);
-  matrixConfig.i2sspeed    = PANEL_CLOCK_SPEED;
+  matrixConfig.line_decoder = decoderFromChoice(decoderChoice);
+  // Waveshare drives its SM5368 (96x48 V2) panels at 16 MHz
+  matrixConfig.i2sspeed    = decoderChoice == 1 ? HUB75_I2S_CFG::HZ_16M : PANEL_CLOCK_SPEED;
   matrixConfig.double_buff = true;   // draw off-screen, then flip = no tearing
 
   frameCanvas = new GFXcanvas16(panelWidth, panelHeight);
@@ -70,8 +134,10 @@ bool Panel::begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice,
   }
   frameCanvas->setTextWrap(false);
   matrixPanel->setBrightness8(brightness);
-  Serial.printf("[Panel] %s  %ux%u  1/%u scan%s  driver %u  clkphase %s\n", model.name, panelWidth, panelHeight,
-                activeScan, fourScanLayout ? " (four-scan remap)" : "", driverChoice, invertClockPhase ? "inverted" : "normal");
+  currentBrightness = brightness;
+  Serial.printf("[Panel] %s  %ux%u  1/%u scan%s  driver %u  row decoder %s  clkphase %s\n", model.name, panelWidth, panelHeight,
+                activeScan, fourScanLayout ? " (four-scan remap)" : "", driverChoice,
+                PANEL_DECODER_NAMES[decoderChoice < PANEL_DECODER_COUNT ? decoderChoice : 0], invertClockPhase ? "inverted" : "normal");
   fill(0);
   show();
   return true;
@@ -79,6 +145,7 @@ bool Panel::begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice,
 
 void Panel::setBrightness(uint8_t brightness) {
   if (matrixPanel) matrixPanel->setBrightness8(brightness);
+  currentBrightness = brightness;
 }
 
 uint16_t Panel::width()  { return panelWidth; }
@@ -120,6 +187,7 @@ void Panel::show() {
     }
   }
   matrixPanel->flipDMABuffer();
+  updatePowerEstimate(framePixels);
 }
 
 void Panel::drawText(const String& text, int16_t leftX, int16_t topY, uint8_t size, uint16_t color) {

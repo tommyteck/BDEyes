@@ -213,6 +213,11 @@ static void handleStatus() {
   json += ",\"following\":" + String(following ? "true" : "false");
   json += ",\"width\":" + String(Panel::width());
   json += ",\"height\":" + String(Panel::height());
+  // Power estimate (no current sensor): this board and its panel, against its own supply
+  json += ",\"watts\":" + String(Panel::estimatedWatts(), 2);
+  json += ",\"peakWatts\":" + String(Panel::peakWatts(), 2);
+  json += ",\"ratedWatts\":" + String(Panel::ratedWatts(), 1);
+  json += ",\"supplyWatts\":" + String(settings.supplyMa * 5 / 1000.0f, 1);
   json += ",\"logoSize\":" + String(Panel::logoSize());
   json += ",\"panelModel\":" + String(settings.panelModel);
   json += ",\"panelModelName\":\"" + String(Panel::modelName()) + "\"";
@@ -220,17 +225,24 @@ static void handleStatus() {
   json += ",\"activeScan\":" + String(Panel::scanDivider());
   json += ",\"fourScan\":" + String(Panel::fourScan() ? "true" : "false");
   json += ",\"panelDriver\":" + String(settings.panelDriver);
+  json += ",\"panelDecoder\":" + String(settings.panelDecoder);
   json += ",\"clockPhaseInvert\":" + String(settings.clockPhaseInvert ? "true" : "false");
   json += ",\"panelModels\":[";
   for (uint8_t modelIndex = 0; modelIndex < PANEL_MODEL_COUNT; modelIndex++) {
     if (modelIndex) json += ",";
     json += "{\"name\":\"" + String(PANEL_MODELS[modelIndex].name) + "\",\"width\":" + String(PANEL_MODELS[modelIndex].width) +
-            ",\"height\":" + String(PANEL_MODELS[modelIndex].height) + ",\"scan\":" + String(PANEL_MODELS[modelIndex].scanDivider) + "}";
+            ",\"height\":" + String(PANEL_MODELS[modelIndex].height) + ",\"scan\":" + String(PANEL_MODELS[modelIndex].scanDivider) +
+            ",\"watts\":" + String(PANEL_MODELS[modelIndex].ratedWatts, 1) + "}";
   }
   json += "],\"panelDrivers\":[";
   for (uint8_t driverIndex = 0; driverIndex < PANEL_DRIVER_COUNT; driverIndex++) {
     if (driverIndex) json += ",";
     json += "\"" + String(PANEL_DRIVER_NAMES[driverIndex]) + "\"";
+  }
+  json += "],\"panelDecoders\":[";
+  for (uint8_t decoderIndex = 0; decoderIndex < PANEL_DECODER_COUNT; decoderIndex++) {
+    if (decoderIndex) json += ",";
+    json += "\"" + String(PANEL_DECODER_NAMES[decoderIndex]) + "\"";
   }
   json += "]";
   json += ",\"maxFrames\":" + String(MAX_FRAMES_PER_IMAGE);
@@ -410,8 +422,10 @@ static const SettingField SETTING_FIELDS[] = {
   { "panelModel",       "Panel model",       KIND_NUMBER,  0, PANEL_MODEL_COUNT - 1, true },
   { "panelScan",        "Scan rate",         KIND_NUMBER,  0, 32,    true  },
   { "panelDriver",      "Driver chip",       KIND_NUMBER,  0, PANEL_DRIVER_COUNT - 1, true },
+  { "panelDecoder",     "Row decoder",       KIND_NUMBER,  0, PANEL_DECODER_COUNT - 1, true },
   { "clockPhaseInvert", "Clock phase",       KIND_SWITCH,  0, 1,     true  },
   { "brightness",       "Brightness",        KIND_NUMBER,  0, 255,   false },
+  { "supplyMa",         "Power supply (mA)", KIND_NUMBER, 500, 20000, false },
   { "side",             "Left / Right",      KIND_NUMBER,  0, 1,     true  },
 };
 static const size_t SETTING_FIELD_COUNT = sizeof(SETTING_FIELDS) / sizeof(SETTING_FIELDS[0]);
@@ -451,8 +465,10 @@ static String settingText(const FrameSettings& settings, const String& key) {
   if (key == "panelModel")       return String(settings.panelModel);
   if (key == "panelScan")        return String(settings.panelScan);
   if (key == "panelDriver")      return String(settings.panelDriver);
+  if (key == "panelDecoder")     return String(settings.panelDecoder);
   if (key == "clockPhaseInvert") return settings.clockPhaseInvert ? "1" : "0";
   if (key == "brightness")       return String(settings.brightness);
+  if (key == "supplyMa")         return String(settings.supplyMa);
   if (key == "side")             return String(settings.side);
   return "";
 }
@@ -536,11 +552,13 @@ static bool parseSetting(const SettingField& field, FrameSettings& settings, con
   else if (key == "followPeople")     settings.followPeople = numberValue == 1;
   else if (key == "radarMirror")      settings.radarMirror = numberValue == 1;
   else if (key == "panelSpacingMm")   settings.panelSpacingMm = numberValue;
+  else if (key == "supplyMa")         settings.supplyMa = numberValue;
   else if (key == "slideshowOn")      settings.slideshowOn = numberValue == 1;
   else if (key == "slideSeconds")     settings.slideSeconds = numberValue;
   else if (key == "panelModel")       settings.panelModel = numberValue;
   else if (key == "panelScan")        settings.panelScan = numberValue;
   else if (key == "panelDriver")      settings.panelDriver = numberValue;
+  else if (key == "panelDecoder")     settings.panelDecoder = numberValue;
   else if (key == "clockPhaseInvert") settings.clockPhaseInvert = numberValue == 1;
   else if (key == "brightness")       settings.brightness = numberValue;
   else if (key == "side")             settings.side = numberValue;
@@ -575,6 +593,7 @@ static void handleGetSettings() {
   json += "},\"meta\":{";
   json += "\"version\":\"" FIRMWARE_VERSION "\"";
   json += ",\"board\":\"" BOARD_NAME "\"";
+  json += ",\"powerIdleWatts\":" + String(POWER_IDLE_WATTS, 2);
   json += ",\"hasEthernet\":" + String(NetLink::hasEthernetHardware() ? "true" : "false");
   json += ",\"wifiPasswordSet\":" + String(settings.wifiPassword.length() ? "true" : "false");
   json += ",\"defaultHostname\":\"" + String(settings.side == SIDE_LEFT ? HOSTNAME_LEFT : HOSTNAME_RIGHT) + "\"";
@@ -583,12 +602,18 @@ static void handleGetSettings() {
   for (uint8_t modelIndex = 0; modelIndex < PANEL_MODEL_COUNT; modelIndex++) {
     if (modelIndex) json += ",";
     json += "{\"name\":\"" + String(PANEL_MODELS[modelIndex].name) + "\",\"width\":" + String(PANEL_MODELS[modelIndex].width) +
-            ",\"height\":" + String(PANEL_MODELS[modelIndex].height) + ",\"scan\":" + String(PANEL_MODELS[modelIndex].scanDivider) + "}";
+            ",\"height\":" + String(PANEL_MODELS[modelIndex].height) + ",\"scan\":" + String(PANEL_MODELS[modelIndex].scanDivider) +
+            ",\"watts\":" + String(PANEL_MODELS[modelIndex].ratedWatts, 1) + "}";
   }
   json += "],\"panelDrivers\":[";
   for (uint8_t driverIndex = 0; driverIndex < PANEL_DRIVER_COUNT; driverIndex++) {
     if (driverIndex) json += ",";
     json += "\"" + String(PANEL_DRIVER_NAMES[driverIndex]) + "\"";
+  }
+  json += "],\"panelDecoders\":[";
+  for (uint8_t decoderIndex = 0; decoderIndex < PANEL_DECODER_COUNT; decoderIndex++) {
+    if (decoderIndex) json += ",";
+    json += "\"" + String(PANEL_DECODER_NAMES[decoderIndex]) + "\"";
   }
   json += "]}}";
   addCorsHeader();

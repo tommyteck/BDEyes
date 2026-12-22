@@ -10,7 +10,7 @@
 --                     in the same design (no second ESPN poll)
 --    Pins             the Scoreboard page's fields, typed or wired
 -- =====================================================================
-local PLUGIN_VERSION = "1.7.0"   -- keep in step with SCRIPT_VERSION in the runtime below
+local PLUGIN_VERSION = "1.8.0"   -- keep in step with SCRIPT_VERSION in the runtime below
 PluginInfo = {
   Name = "TomTek Designs~BD Eyes " .. PLUGIN_VERSION,   -- shown in Designer's plugin list
   Version = PLUGIN_VERSION,
@@ -55,9 +55,10 @@ function GetControls(props)
   led("Connected"); textIndicator("ConnectionStatus"); textIndicator("Hostname"); textIndicator("Side")
   textIndicator("Firmware"); textIndicator("ScriptVersion")
   -- Live page
-  for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime" }) do
+  for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime", "Power" }) do
     textIndicator(tile .. "Value"); textIndicator(tile .. "Detail")
   end
+  add({ Name = "PowerMeter", ControlType = "Indicator", IndicatorType = "Meter", Min = 0, Max = 1, Count = 1, UserPin = true, PinStyle = "Output" })
   toggles("Look", 5)                                             -- Eyes, Images, Scoreboard, RTA Spectrum, Flag
   add({ Name = "Brightness", ControlType = "Knob", ControlUnit = "Percent", Min = 0, Max = 100, Count = 1, UserPin = true, PinStyle = "Both" })
   triggers("NextImage"); triggers("TestPattern"); textIndicator("LookStatus")
@@ -107,7 +108,7 @@ local COLORS = {
 }
 local PANEL_WIDTH = 500
 local LAYOUT_SCALE = 1.3   -- drawn at 500 px wide, shown at 650 px (same as the DMXinator plugin)
-local PAGE_HEIGHTS = { Live = 432, Scoreboard = 430, RTA = 196, People = 472 }
+local PAGE_HEIGHTS = { Live = 493, Scoreboard = 430, RTA = 196, People = 472 }
 
 function GetControlLayout(props)
   local layout, graphics = {}, {}
@@ -190,9 +191,10 @@ function GetControlLayout(props)
   end
 
   if currentPage == "Live" then
-    card("Live output", "Both panels, from the Left board", 8, 52, 484, 146)
+    card("Live output", "Both panels, from the Left board; power is the Left board's own", 8, 52, 484, 207)
     local tileTitles = { { "Look", "SHOWING" }, { "Network", "NETWORK" }, { "Audio", "NETWORK AUDIO" },
-                         { "Right", "RIGHT PANEL" }, { "Panel", "MATRIX DISPLAY" }, { "Uptime", "UPTIME" } }
+                         { "Right", "RIGHT PANEL" }, { "Panel", "MATRIX DISPLAY" }, { "Uptime", "UPTIME" },
+                         { "Power", "POWER (EST.)" } }
     local tileWidth, tileHeight = 152, 56
     for tileIndex, tile in ipairs(tileTitles) do
       local tileX = 17 + ((tileIndex - 1) % 3) * (tileWidth + 5)
@@ -200,34 +202,40 @@ function GetControlLayout(props)
       box(tileX, tileY, tileWidth, tileHeight, COLORS.raised, COLORS.line, 5)
       label(tile[2], tileX + 6, tileY + 4, tileWidth - 12, 10, 7, COLORS.muted, "Medium")
       display(tile[1] .. "Value", "Live~" .. tile[1] .. " Value", tileX + 5, tileY + 15, tileWidth - 10, 16, 11, "Bold", "Left", "Roboto Mono", COLORS.raised)
-      display(tile[1] .. "Detail", "Live~" .. tile[1] .. " Detail", tileX + 5, tileY + 32, tileWidth - 10, 22, 7, "Regular", "Left", "Roboto Mono", COLORS.raised)
+      if tile[1] == "Power" then
+        display(tile[1] .. "Detail", "Live~" .. tile[1] .. " Detail", tileX + 5, tileY + 31, tileWidth - 10, 16, 7, "Regular", "Left", "Roboto Mono", COLORS.raised)
+        layout["PowerMeter"] = { PrettyName = "Live~Power Meter", Style = "Meter", MeterStyle = "Level", ShowTextbox = false, Color = COLORS.good,
+                                 Position = { tileX + 6, tileY + 48 }, Size = { tileWidth - 12, 5 } }
+      else
+        display(tile[1] .. "Detail", "Live~" .. tile[1] .. " Detail", tileX + 5, tileY + 32, tileWidth - 10, 22, 7, "Regular", "Left", "Roboto Mono", COLORS.raised)
+      end
     end
 
-    card("Content", "The first ready look in the priority list shows", 8, 204, 484, 152)
+    card("Content", "The first ready look in the priority list shows", 8, 265, 484, 152)
     for slotNumber = 1, 3 do
       local slotX = 17 + (slotNumber - 1) * 120
-      label("Priority " .. slotNumber, slotX, 224, 80, 10, 7)
+      label("Priority " .. slotNumber, slotX, 285, 80, 10, 7)
       layout["Priority" .. slotNumber] = { PrettyName = "Content~Priority " .. slotNumber, Style = "ComboBox", Font = "Roboto Mono",
-                                           FontSize = 9, Position = { slotX, 235 }, Size = { 112, 18 } }
+                                           FontSize = 9, Position = { slotX, 296 }, Size = { 112, 18 } }
     end
-    display("ContentStatus", "Content~Showing", 377, 224, 107, 30, 7)
-    label("Look by hand (lasts until the list changes its mind)", 17, 259, 300, 10, 7)
-    segmented("Look", "Content~Look", { "Eyes", "Images", "Scoreboard", "RTA Spectrum", "Flag" }, 17, 270, 58)
-    action("LookAuto", "Content~Back To Priority List", "Back to list", 329, 272, 74)
-    label("Brightness", 17, 298, 80, 10, 7)
-    fader("Brightness", "Content~Brightness", 17, 311, 140)
-    label("Eye style", 165, 298, 80, 10, 7)
+    display("ContentStatus", "Content~Showing", 377, 285, 107, 30, 7)
+    label("Look by hand (lasts until the list changes its mind)", 17, 320, 300, 10, 7)
+    segmented("Look", "Content~Look", { "Eyes", "Images", "Scoreboard", "RTA Spectrum", "Flag" }, 17, 331, 58)
+    action("LookAuto", "Content~Back To Priority List", "Back to list", 329, 333, 74)
+    label("Brightness", 17, 359, 80, 10, 7)
+    fader("Brightness", "Content~Brightness", 17, 372, 140)
+    label("Eye style", 165, 359, 80, 10, 7)
     layout["EyeStyle"] = { PrettyName = "Content~Eye Style", Style = "ComboBox", Font = "Roboto Mono", FontSize = 9,
-                           Position = { 165, 309 }, Size = { 120, 18 } }   -- theme colors, so the text reads in light and dark mode
-    action("NextImage", "Content~Next Image", "Next image", 293, 309, 70)
-    action("TestPattern", "Content~Test Pattern", "Test pattern", 369, 309, 70)
-    display("LookStatus", "Content~Status", 17, 334, 467, 16, 7)
+                           Position = { 165, 370 }, Size = { 120, 18 } }   -- theme colors, so the text reads in light and dark mode
+    action("NextImage", "Content~Next Image", "Next image", 293, 370, 70)
+    action("TestPattern", "Content~Test Pattern", "Test pattern", 369, 370, 70)
+    display("LookStatus", "Content~Status", 17, 395, 467, 16, 7)
 
-    card("Tools", "These act immediately", 8, 362, 484, 50)
-    action("RefreshTeams", "Tools~Refresh Teams From ESPN", "Refresh teams from ESPN", 17, 386, 130)
-    action("Reboot", "Tools~Reboot", "Reboot", 153, 386, 60, COLORS.bad)
-    display("ToolsStatus", "Tools~Status", 219, 384, 265, 24, 7)
-    footer(418)
+    card("Tools", "These act immediately", 8, 423, 484, 50)
+    action("RefreshTeams", "Tools~Refresh Teams From ESPN", "Refresh teams from ESPN", 17, 447, 130)
+    action("Reboot", "Tools~Reboot", "Reboot", 153, 447, 60, COLORS.bad)
+    display("ToolsStatus", "Tools~Status", 219, 445, 265, 24, 7)
+    footer(479)
 
   elseif currentPage == "Scoreboard" then
     card("Game data", "Where the Scoreboard gets its game", 8, 52, 484, 98)
@@ -321,7 +329,7 @@ if Controls then
   --  Polls the Left board's /api/status every second, sends looks and
   --  brightness, and keeps the Scoreboard fed from the chosen source.
   -- =====================================================================
-  local SCRIPT_VERSION = "1.7.0"          -- bump with PluginInfo.Version
+  local SCRIPT_VERSION = "1.8.0"          -- bump with PluginInfo.Version
   local rapidjson = require("rapidjson")
 
   local SETTINGS = {
@@ -496,7 +504,9 @@ if Controls then
     board.online = false
     ui.setBoolean("Connected", false)
     ui.setText("ConnectionStatus", reason)
-    for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime" }) do ui.setText(tile .. "Value", "-") end
+    for _, tile in ipairs({ "Look", "Network", "Audio", "Right", "Panel", "Uptime", "Power" }) do ui.setText(tile .. "Value", "-") end
+    local powerMeter = ui.control("PowerMeter")
+    if powerMeter then powerMeter.Position = 0 end
   end
 
   local function renderStatus(status)
@@ -605,6 +615,25 @@ if Controls then
     ui.setText("UptimeValue", formatUptime(tonumber(status.uptimeSeconds) or 0))
     ui.setText("UptimeDetail", string.format("%d teams saved  %d KB free", tonumber(status.teamCount) or 0,
                math.floor(((tonumber(status.totalBytes) or 0) - (tonumber(status.usedBytes) or 0)) / 1024)))
+    -- Power (est.): the Left board and its panel against its own supply (no current sensor; see the README)
+    local watts = tonumber(status.watts)
+    if watts then
+      local supplyWatts = tonumber(status.supplyWatts) or 15
+      if supplyWatts <= 0 then supplyWatts = 15 end
+      local peakWatts = tonumber(status.peakWatts) or watts
+      local powerPercent = watts / supplyWatts * 100
+      ui.setText("PowerValue", string.format("%.1f W", watts))
+      ui.setText("PowerDetail", string.format("%d%% of %.1f W  peak %.1f W", math.floor(powerPercent + 0.5), supplyWatts, peakWatts))
+      local powerMeter = ui.control("PowerMeter")
+      if powerMeter then
+        powerMeter.Position = math.max(0, math.min(1, powerPercent / 100))
+        local meterColor = powerPercent > 100 and "#FF5A5F" or powerPercent >= 85 and "#FF9F1C" or "#3DDC84"
+        if powerMeter.Color ~= meterColor then powerMeter.Color = meterColor end
+      end
+    else
+      ui.setText("PowerValue", "-")
+      ui.setText("PowerDetail", "Firmware 2.5.0 or later")
+    end
     if not isHeld("Brightness") then
       local brightnessControl = ui.control("Brightness")
       local percent = math.floor((tonumber(status.brightness) or 0) * 100 / 255 + 0.5)

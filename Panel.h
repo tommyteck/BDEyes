@@ -14,7 +14,8 @@ namespace Panel {
   static const uint16_t MAX_HEIGHT = 64;
 
   // scanChoice: 0 = model default, otherwise the 1/N divider (16, 20, 24, 32)
-  bool begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice,
+  // decoderChoice: index into PANEL_DECODER_NAMES (row decoder)
+  bool begin(uint8_t modelIndex, uint8_t scanChoice, uint8_t driverChoice, uint8_t decoderChoice,
              bool invertClockPhase, uint8_t brightness);
   void setBrightness(uint8_t brightness);
 
@@ -27,6 +28,13 @@ namespace Panel {
 
   // Is this scan rate possible for this model? (height/2 or height/4)
   bool scanSupported(uint8_t modelIndex, uint8_t scanDivider);
+
+  // Power estimate (there is no current sensor): the light in the frame being shown
+  // (CIE-corrected, as the panel library drives it) times brightness, scaled to the
+  // model's rated watts, plus POWER_IDLE_WATTS for the board and the panel's chips.
+  float estimatedWatts();       // right now
+  float peakWatts();            // highest in the last 2 s
+  float ratedWatts();           // model rating + idle: full white at full brightness
 
   uint16_t* frameBuffer();      // width() * height() pixels, row by row
   void fill(uint16_t color);

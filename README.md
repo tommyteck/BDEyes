@@ -4,7 +4,8 @@
 
 Two **Waveshare RGB-Matrix** HUB75 panels, each driven by its own ESP32-S3 board. They work as a **Left** and **Right** pair. Two controller boards are supported. Pick one with `CONTROLLER_BOARD` in `Config.h`:
 
-- **Waveshare ESP32-S3-RGB-Matrix** (the default): the panel plugs into the board's HUB75 connector. WiFi.
+- **Seengreat RGB-Matrix-HUB75-S3** (the default): the panel plugs onto the board's 2x8 header (or a ribbon cable to its box header). ESP32-S3-WROOM-1-N16R8, WiFi. Pins from [Seengreat's wiki](https://seengreat.com/wiki/214/). Radar TX goes to the IO46 breakout pin.
+- **Waveshare ESP32-S3-RGB-Matrix**: the panel plugs into the board's HUB75 connector. WiFi.
 - **Waveshare ESP32-S3-ETH**: the panel is jumper-wired to the 40-pin header. 16 MB flash, 8 MB PSRAM, Ethernet.
 
 ## What it looks like
@@ -99,7 +100,8 @@ Pick the model on each board's web page under **Panel**. Saving restarts the boa
 | RGB-Matrix-P4-80x40 | 80 × 40 | 1/20 |
 
 - **Scan rate:** Auto uses the model's own rate. 1/16, 1/20, 1/24 or 1/32 can be forced. A scan of height ÷ 2 is the standard layout. A scan of height ÷ 4 (a 64 × 64 panel at 1/16) is a *four-scan* panel, and BD Eyes remaps it in software. If that image comes out in stripes, change `FOUR_SCAN_PIXEL_BASE` in `Config.h` (16 → 8 or 32). Other combinations are refused.
-- **Driver chip:** Waveshare's RGB-Matrix panels use **FM6126A** (the default on the ESP32-S3-RGB-Matrix board, as in all of Waveshare's examples for it); without it they stay completely black. Shift register is the default on the ESP32-S3-ETH board, for plain panels. A board updated to 2.3.1 that had Shift register saved moves to FM6126A once.
+- **Driver chip:** Shift register (standard) for Waveshare's panels. Try FM6126A on other panels that stay black.
+- **Row decoder:** Waveshare's 96x48 panel comes in two versions. **V2 needs SM5368** (the default for the 96x48 model, and run at 16 MHz, as in Waveshare's ESP32 Arduino guide); with the wrong decoder the panel stays black apart from a few stray rows at power-up. V1 uses Standard (74HC138).
 - **Clock phase:** invert it if the picture is shifted by a pixel or has colour fringes.
 - Eyes, spectrum, game layout and text all scale to the panel. Team logos are square: 32 px on 96×48 and 64×64, 24 px on 80×40, 16 px on 64×32.
 - Images and logos are saved at the size of the panel they were made for. After a model change, ones made for another size stay stored but aren't shown. The image list greys them out.
@@ -327,6 +329,20 @@ The **Test pattern** button shows six colour bars, a white border and a diagonal
 | `Settings.*`, `SharedState.h`, `App.h`, `ImageFormat.h` | settings and shared types |
 | `partitions.csv` | 16 MB layout: 2 × 3 MB app (web firmware update) + ~9.9 MB LittleFS |
 
+## Power meter (estimated)
+
+The **Power (est.)** tile in Live output shows about how many watts each board and its panel draw from that board's own supply, as a share of **Power supply (mA at 5 V)** (Matrix Display card, 3000 mA by default: a USB-C PD supply gives 3 A at 5 V). The highest reading of the last 2 seconds is a tick on the bar. The bar turns orange at 85 % and red above 100 %. The Q-SYS plugin shows the same tile for the Left board.
+
+There is no current sensor, so this is an **estimate**, worked out the way DMXinator does it:
+- the light in the frame being shown, CIE-corrected the way the panel library drives the LEDs (a white pixel at full counts 1, a dark one 0), averaged over the panel;
+- times the brightness;
+- scaled to the panel model's rated watts (`ratedWatts` in `PanelModels.h`: Waveshare's 20 W for the 96x48, or its recommended supply for models with no rating);
+- plus `POWER_IDLE_WATTS` (1.5 W in `Config.h`) for the ESP32 with WiFi and the panel's driver chips with the panel dark.
+
+The hint under Power supply shows what full white could draw at the current brightness, and warns when that's more than the supply, with the brightness that keeps it inside. Panels vary, so measure once with a USB-C power meter (dark panel, then a full white test at full brightness) and adjust `POWER_IDLE_WATTS` and the model's `ratedWatts` to match.
+
+`/api/status` reports `watts`, `peakWatts`, `ratedWatts` and `supplyWatts`. Setting: `supplyMa` (500 to 20000).
+
 ## Web API
 
 | Method | Path | Notes |
@@ -336,7 +352,7 @@ The **Test pattern** button shows six colour bars, a white border and a diagonal
 | GET/POST | `/api/game` | see above |
 | GET | `/api/teams` | saved ESPN team list: code, name, colour, alternate colour, display colour |
 | POST | `/api/teams/refresh` | download the team list from ESPN now |
-| POST | `/api/settings` | `brightness`, `slideSeconds`, `slideshowOn`, `eyeColor` (#rrggbb), `eyeStyle` (0 Classic, 1 Bette Davis, 2 Cleopatra, 3 Sexy, 4 Cartoon), `aesGroup`, `aesPort`, `aesChannels`, `spectrumGain`, `spectrumMirror`, `gameStyle`, `eventSeconds`, `priority1` … `priority3` (0 Images, 1 Eyes, 2 RTA Spectrum, 3 Scoreboard, 4 Flag, 5 none), `flagWave`, `finalHoldMinutes`, `silenceDb`, `silenceSeconds`, `audioTimeoutMs`, `side`, `panelModel`, `panelScan`, `panelDriver`, `clockPhaseInvert` (these last five restart) |
+| POST | `/api/settings` | `brightness`, `slideSeconds`, `slideshowOn`, `eyeColor` (#rrggbb), `eyeStyle` (0 Classic, 1 Bette Davis, 2 Cleopatra, 3 Sexy, 4 Cartoon), `aesGroup`, `aesPort`, `aesChannels`, `spectrumGain`, `spectrumMirror`, `gameStyle`, `eventSeconds`, `priority1` … `priority3` (0 Images, 1 Eyes, 2 RTA Spectrum, 3 Scoreboard, 4 Flag, 5 none), `flagWave`, `finalHoldMinutes`, `silenceDb`, `silenceSeconds`, `audioTimeoutMs`, `side`, `supplyMa`, `panelModel`, `panelScan`, `panelDriver`, `clockPhaseInvert` (these last five restart) |
 | POST | `/api/upload?name=[&kind=logo]` | multipart `.tti` |
 | GET | `/api/file?name=[&kind=logo]` | raw `.tti` |
 | POST | `/api/network` | `staticIp` 0/1, `ipAddress`, `subnetMask`, `gatewayAddress`, `dnsAddress` (restarts) |

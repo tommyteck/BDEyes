@@ -266,6 +266,11 @@ body.viewer [data-admin] { display: none !important; }
 .savebar .message { font-size: 13.5px; }
 .banner { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-radius: 10px; margin-bottom: 18px; background: var(--warn-tint); border: 1px solid var(--warn-line); color: var(--warn); }
 .banner.visible { display: flex; }
+.power-bar { position: relative; height: 8px; margin-top: 10px; border-radius: 4px; background: var(--field); border: 1px solid var(--line); overflow: hidden; }
+.power-bar .power-fill { height: 100%; width: 0; background: var(--good); transition: width .2s; }
+.power-bar .power-fill.warn { background: var(--warn); } .power-bar .power-fill.bad { background: var(--bad); }
+.power-bar .power-peak { position: absolute; top: 0; bottom: 0; width: 2px; left: 0; background: var(--text); opacity: .7; }
+.tile .value.warn { color: var(--warn); } .tile .value.bad { color: var(--bad); }
 .tile-meter { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; }
 .tile-meter[hidden] { display: none; }
 .tile-meter-row { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; color: var(--muted); }
@@ -418,6 +423,8 @@ body.follower [data-leader] { display: none !important; }
       <div class="tile"><label>Network audio</label><div class="value" id="audioValue">—</div><div class="sub" id="audioSub">—</div></div>
       <div class="tile"><label>Storage</label><div class="value" id="storageValue">—</div><div class="sub" id="storageSub">—</div>
         <div class="meter"><div id="storageFill"></div></div></div>
+      <div class="tile" id="powerTile"><label>Power (est.)</label><div class="value" id="powerValue">—</div><div class="sub two-lines" id="powerSub">—</div>
+        <div class="power-bar" title="Estimated draw from this panel's supply: the picture being shown and the brightness, plus the board itself"><div class="power-fill" id="powerFill"></div><div class="power-peak" id="powerPeak"></div></div></div>
       <div class="tile"><label>Uptime</label><div class="value" id="uptimeValue">—</div><div class="sub" id="uptimeSub">—</div></div>
     </div>
   </section>
@@ -645,7 +652,7 @@ body.follower [data-leader] { display: none !important; }
   </section>
 
   <section class="card" id="matrix">
-    <header><h2>Matrix Display</h2><p>Panel model, scan rate, driver chip, clock phase and brightness</p></header>
+    <header><h2>Matrix Display</h2><p>Panel model, scan rate, driver chip, clock phase, brightness and power</p></header>
     <div class="body grid">
       <div class="field"><label for="panelModel">Panel model</label>
         <select id="panelModel" name="panelModel"></select>
@@ -661,12 +668,17 @@ body.follower [data-leader] { display: none !important; }
         <div class="hint" id="panelScanHint"></div></div>
       <div class="field"><label for="panelDriver">Driver chip</label>
         <select id="panelDriver" name="panelDriver"></select>
-        <div class="hint">Try <b>FM6126A</b> if the panel stays black.</div></div>
+        <div class="hint">Shift register for Waveshare's panels. Try <b>FM6126A</b> on other panels that stay black.</div></div>
+      <div class="field"><label for="panelDecoder">Row decoder</label>
+        <select id="panelDecoder" name="panelDecoder"></select>
+        <div class="hint">Waveshare's 96x48 <b>V2</b> needs <b>SM5368</b>; the panel stays black (or shows a few stray rows) with the wrong one. V1 panels: Standard.</div></div>
       <div class="field"><label>Clock phase</label>
         <label class="toggle"><input type="checkbox" name="clockPhaseInvert" id="clockPhaseInvert"><span class="track"></span><span class="text">Invert</span></label>
         <div class="hint">Flip if the picture is shifted by a pixel or has colour fringes.</div></div>
       <div class="field wide" data-leader><label for="brightness">Brightness</label>
         <div class="range-row"><input type="range" id="brightness" name="brightness"><span class="range-value" id="brightnessValue">—</span></div></div>
+      <div class="field"><label for="supplyMa">Power supply (mA at 5 V)</label><input type="number" id="supplyMa" name="supplyMa" min="500" max="20000" step="100">
+        <div class="hint" id="supplyHint"></div></div>
     </div>
   </section>
 
@@ -927,6 +939,19 @@ function refreshDerived() {
       : "Standard layout: 1/" + scanInUse + " on " + modelInfo.height + " rows.";
   }
   byId("brightnessValue").textContent = Math.round(Number(byId("brightness").value) / 2.55) + "%";
+  // Power supply: what full white could draw at this brightness, against the supply
+  if (modelInfo) {
+    const idleWatts = meta.powerIdleWatts || 1.5;
+    const supplyWatts = (Number(byId("supplyMa").value) || 0) * 5 / 1000;
+    const fullWhiteWatts = idleWatts + Math.max(0, modelInfo.watts - idleWatts) * Number(byId("brightness").value) / 255;
+    let supplyHintHtml = "Each board's own panel supply; the Power (est.) tile shows the draw against it. " +
+      "Full white at this brightness could draw about <b>" + fullWhiteWatts.toFixed(1) + " W</b> (panel rated " + modelInfo.watts.toFixed(1) + " W at full brightness).";
+    if (supplyWatts > 0 && fullWhiteWatts > supplyWatts) {
+      supplyHintHtml += "<br><span class='warn-text'>That's more than the " + supplyWatts.toFixed(1) + " W supply: bright pictures could brown out the board. " +
+        "Lower the brightness to " + Math.max(0, Math.floor((supplyWatts - idleWatts) / Math.max(0.1, modelInfo.watts - idleWatts) * 100)) + "% or less, or use a bigger supply.</span>";
+    }
+    byId("supplyHint").innerHTML = supplyHintHtml;
+  }
   byId("spectrumGainValue").textContent = byId("spectrumGain").value;
   byId("eyeColorValue").textContent = byId("eyeColor").value;
   const eyeStyleHints = [
@@ -956,6 +981,7 @@ async function loadSettings() {
   if (!byId("panelModel").options.length) {
     meta.panelModels.forEach((modelInfo, modelIndex) => byId("panelModel").add(new Option(modelInfo.name, modelIndex)));
     meta.panelDrivers.forEach((driverName, driverIndex) => byId("panelDriver").add(new Option(driverName, driverIndex)));
+    (meta.panelDecoders || []).forEach((decoderName, decoderIndex) => byId("panelDecoder").add(new Option(decoderName, decoderIndex)));
   }
   fillForm(savedSettings);
   byId("footer").textContent = "BD Eyes v" + meta.version + " · " + meta.board + " · By TomTek Designs";
@@ -2553,6 +2579,18 @@ function renderStatus(status) {
   byId("storageSub").textContent = formatBytes(status.usedBytes) + " of " + formatBytes(status.totalBytes);
   byId("storageFill").style.width = (usedFraction * 100).toFixed(1) + "%";
   byId("storageFill").className = usedFraction > .9 ? "bad" : usedFraction > .75 ? "warn" : "";
+  // Power (est.): watts against this board's own supply, with the 2-second peak as a tick
+  if (typeof status.watts === "number") {
+    const supplyWatts = status.supplyWatts || 15;
+    const powerPercent = status.watts / supplyWatts * 100;
+    const powerLevel = powerPercent > 100 ? "bad" : powerPercent >= 85 ? "warn" : "good";
+    byId("powerValue").textContent = status.watts.toFixed(1) + " W";
+    byId("powerValue").className = "value " + (powerLevel === "good" ? "" : powerLevel);
+    byId("powerSub").textContent = Math.round(powerPercent) + "% of " + supplyWatts.toFixed(1) + " W supply\npeak " + (status.peakWatts || status.watts).toFixed(1) + " W";
+    byId("powerFill").style.width = Math.min(100, powerPercent) + "%";
+    byId("powerFill").className = "power-fill " + (powerLevel === "good" ? "" : powerLevel);
+    byId("powerPeak").style.left = "calc(" + Math.min(100, (status.peakWatts || status.watts) / supplyWatts * 100) + "% - 2px)";
+  }
   byId("uptimeValue").textContent = formatUptime(status.uptimeSeconds);
   byId("uptimeSub").textContent = "v" + status.version + " · heap " + formatBytes(status.freeHeap);
 
